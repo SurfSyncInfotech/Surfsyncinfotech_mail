@@ -148,7 +148,7 @@ async function setupOrders() {
   await importSavedOrders();
 }
 
-function prepareOrders() {
+export function prepareOrders() {
   if (!ready) {
     ready = setupOrders().catch((error) => {
       ready = null;

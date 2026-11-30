@@ -94,7 +94,7 @@ async function ensureOnboarding() {
   `);
 }
 
-function prepareOnboarding() {
+export function prepareOnboarding() {
   if (!ready) ready = ensureOnboarding();
   return ready;
 }

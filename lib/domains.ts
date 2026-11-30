@@ -4,6 +4,7 @@ import type { RowDataPacket } from "mysql2";
 import { prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
+import { sessionActive } from "@/lib/session";
 import { readAuthToken } from "@/lib/token";
 
 type CompanyRow = RowDataPacket & { id: string; status: "active" | "suspended"; admin_email: string };
@@ -102,6 +103,9 @@ async function companyAdmin(request: Request) {
     return { error: Response.json({ success: false, message: "Only a Company Admin can manage domains" }, { status: 403 }) };
   }
   await prepareDomains();
+  if (!(await sessionActive(token, request))) {
+    return { error: Response.json({ success: false, message: "This session has ended. Log in again." }, { status: 401 }) };
+  }
   const pool = getPool();
   const [users] = await pool.query<UserRow[]>("SELECT id, email, role, company_id FROM users WHERE email = ? AND role = 'company_admin' LIMIT 1", [
     token.email,

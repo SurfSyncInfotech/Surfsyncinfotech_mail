@@ -37,14 +37,27 @@ The token contains the user ID, email, and role. Roles used by the API are
 
 | Endpoint group | Required identity |
 | --- | --- |
-| `/api/company/*`, `/api/domains/*`, `/api/mailboxes/*` | `company_admin` token |
-| `/api/mail/*` | `employee` token |
-| `/api/admin/dashboard`, `/api/admin/companies`, `/api/admin/plans`, `/api/admin/migrations`, `/api/admin/stalwart/test`, `/api/onboarding/*` | `super_admin` token |
+| `/api/company/*`, `/api/domains/*`, `/api/mailboxes/*`, `/api/workspace/*` | `company_admin` token |
+| `/api/mail/*`, `/api/webmail/*` | `employee` token |
+| `/api/admin/*` (except `/api/admin/orders`), `/api/onboarding/*` | `super_admin` token |
 | `/api/admin/orders` | `ADMIN_API_KEY` bearer value (not a login token) |
-| `/api/plans`, `/api/auth/*`, `/api/checkout/*` | No bearer token required by these handlers |
+| `/api/auth/me`, `/api/auth/logout`, `/api/auth/change-password` | Any login token |
+| `/api/plans`, `/api/auth/register`, `/api/auth/login`, `/api/auth/reset-password`, `/api/checkout/*` | No bearer token required by these handlers |
 
 Most protected endpoints return `401` when the bearer token is missing, invalid,
 or expired, and `403` when its role is not permitted.
+
+### Sessions
+
+Every protected request also checks the database, so a token stops working when:
+
+- the user logs out (`POST /api/auth/logout` revokes that one token),
+- the user logs out everywhere (`{ "allSessions": true }`), changes the password,
+  or resets the password (all of that user's tokens end),
+- the account is deleted.
+
+Tokens issued before this change carry no version and keep working until they expire.
+An employee cannot log in while their company or mailbox is suspended (`403`).
 
 ## Endpoint index
 
@@ -75,6 +88,30 @@ or expired, and `403` when its role is not permitted.
 | `POST` | `/api/admin/plans` | Super admin | Create, update, or deactivate a plan |
 | `POST` | `/api/admin/migrations` | Super admin | Create missing migration tables |
 | `POST` | `/api/admin/stalwart/test` | Super admin | Test the Stalwart management API connection |
+| `GET` | `/api/auth/me` | Any login | Current user, company, and mailbox |
+| `POST` | `/api/auth/logout` | Any login | End this token, or every session |
+| `POST` | `/api/auth/change-password` | Any login | Change own password |
+| `GET` | `/api/admin/companies/{id}` | Super admin | One company: admin, usage, domains, mailboxes, payments, activity |
+| `POST` | `/api/admin/companies` | Super admin | Create a company and its admin login (no payment) |
+| `GET` | `/api/admin/domains` | Super admin | All domains across companies |
+| `GET` | `/api/admin/mailboxes` | Super admin | All mailboxes across companies |
+| `GET` | `/api/admin/billing` | Super admin | All payments, with totals |
+| `GET` | `/api/admin/audit-logs` | Super admin | Activity log |
+| `GET` | `/api/admin/reports` | Super admin | Monthly revenue and subscription series |
+| `GET` / `PUT` | `/api/admin/settings` | Super admin | Read or save platform settings |
+| `GET` | `/api/company/mailboxes` | Company admin | List the company's mailboxes with usage |
+| `GET` | `/api/workspace/billing` | Company admin | The company's payment history |
+| `GET` / `POST` | `/api/workspace/aliases` | Company admin | List or create aliases |
+| `DELETE` | `/api/workspace/aliases/{id}` | Company admin | Delete an alias |
+| `GET` / `PUT` | `/api/workspace/account` | Company admin | Profile and security; update profile or password |
+| `POST` | `/api/workspace/team/invite` | Company admin | Add an employee (creates the mailbox) |
+| `GET` | `/api/webmail/folders` | Employee | Folders with total and unread counts, labels |
+| `POST` | `/api/mail/update` | Employee | Read/unread, star, important, move, delete, restore, labels |
+| `GET` / `POST` | `/api/webmail/contacts` | Employee | List or add contacts |
+| `PUT` / `DELETE` | `/api/webmail/contacts/{id}` | Employee | Edit or delete a contact |
+| `GET` / `POST` | `/api/webmail/calendar/events` | Employee | List or add events |
+| `PUT` / `DELETE` | `/api/webmail/calendar/events/{id}` | Employee | Edit or delete an event |
+| `GET` / `PUT` | `/api/webmail/settings` | Employee | Signature, display name, and preferences |
 | `GET` | `/api/admin/orders` | `ADMIN_API_KEY` | List orders, optionally filtered by status |
 | `GET` | `/api/admin/orders/{id}` | `ADMIN_API_KEY` | Read one order |
 
@@ -342,6 +379,128 @@ other routes do not set cross-origin headers in their handlers.
   be `paid`, `pending_payment`, or `failed`; other values return the unfiltered
   list.
 - `GET /api/admin/orders/{id}` returns one order or `404`.
+
+## Panel APIs (added 2026-11-28)
+
+All of these return `{ "success": true, ... }` or `{ "success": false, "message": "..." }`.
+List endpoints accept `limit` (default 50, max 200, max 500 for audit logs) and `offset`,
+and return `total`, `limit`, and `offset`. Dates are ISO 8601 strings; money is in rupees.
+
+### Shared
+
+- `GET /api/auth/me` → `user` (`userId`, `name`, `email`, `role`, `phone`, `lastLoginAt`,
+  `passwordChangedAt`, `createdAt`), `company` (with `subscription`, or `null` for super
+  admin and customer), `mailbox` (employees only), and `session.expiresAt`. Panels can call
+  it on page load to check that a stored token is still valid.
+- `POST /api/auth/logout` with optional `{ "allSessions": true }`.
+- `POST /api/auth/change-password` with `{ "currentPassword": "...", "newPassword": "..." }`.
+  The response has a new `token`. Use it in place of the old one, because every
+  earlier token of that user stops working.
+
+### Super Admin
+
+- `GET /api/admin/companies/{id}` → `company` with `subscription`, `admin`, `usage`
+  (`mailboxesUsed`, `mailboxesAllowed`, `storageUsedBytes`, `storageUsedGb`, `storageAllocatedGb`),
+  `domains` (with DNS `records`, never the DKIM private key), `mailboxes`, `payments`, and
+  the last 20 entries of `recentActivity`.
+- `POST /api/admin/companies`:
+  ```json
+  { "companyName": "Northwind Logistics", "adminName": "Ananya Kapoor", "adminEmail": "ananya@northwind.in", "planId": "house", "billingCycle": "monthly" }
+  ```
+  `planId` is any active plan ID from the `plans` table (including plans created through
+  `/api/admin/plans`). `billingCycle` is `monthly` or `annual`; the renewal date is one month
+  or one year ahead. Returns `201` with `company`, `admin`, and a one-time `temporaryPassword`.
+  No payment is recorded. Returns `409` if the admin email is already in use.
+- `GET /api/admin/domains`, with optional filters `companyId`, `verified=true|false`, and `q`.
+- `GET /api/admin/mailboxes`, with optional filters `companyId`, `status=active|suspended`, and `q`.
+- `GET /api/admin/billing`, with optional filters `status=paid|pending_payment|failed`, `companyId`, and
+  `q`. Returns `summary` (`paidRevenue`, `paidCount`, `pendingCount`, `failedCount`) and
+  `payments`. Each payment (order) is one invoice row, with `invoiceNumber` equal to the order ID.
+  This uses the super-admin login token. The `ADMIN_API_KEY` order endpoints are unchanged.
+- `GET /api/admin/audit-logs`, with optional filters `companyId`, `userId`, `action` (prefix, for example
+  `auth.` or `mailbox.`), `from`, and `to`. Logged actions: `auth.login`, `auth.login_failed`,
+  `auth.logout`, `auth.logout_all`, `auth.password_change`, `auth.password_change_failed`,
+  `account.update`, `company.create`, `company.suspend`, `company.activate`, `plan.create`,
+  `plan.update`, `plan.deactivate`, `onboarding.complete`, `domain.add`, `domain.verify`,
+  `mailbox.create`, `mailbox.delete`, `mailbox.reset_password`, `alias.create`, `alias.delete`,
+  `team.invite`, `settings.update`, and `webmail.settings_update`. Passwords and tokens are never logged.
+- `GET /api/admin/reports?months=12` (1–36) returns `revenue[]` (`month`, `amount`, `payments`),
+  `subscriptions[]` (`month`, `newCompanies`, `activeSubscriptions`), and `subscriptionsByPlan[]`.
+- `GET /api/admin/settings` and `PUT /api/admin/settings` with any of `platformName`, `supportEmail`,
+  `salesEmail`, `billingEmail`, `defaultBillingCycle` (`monthly`/`annual`), `gracePeriodDays` (0–90),
+  `maintenanceMode` (boolean), and `maintenanceMessage`. Unknown keys return `400`. These values are
+  stored for the panels to read. The API does not act on them yet (for example, maintenance
+  mode does not block requests).
+
+### Company Admin
+
+- `GET /api/company/mailboxes` → `summary` (`used`, `allowed`, `remaining`, `storageUsedBytes`,
+  `storageAllowedGb`) and `mailboxes[]` (`email`, `name`, `status`, `usedBytes`, `usedGb`, `storageGb`,
+  `usedPercent`, `aliasCount`, `lastLoginAt`, `createdAt`).
+- `GET /api/workspace/billing` → `subscription`, `totalPaid`, and `invoices[]` (paid and failed
+  payments of this company).
+- `GET /api/workspace/aliases`, `POST /api/workspace/aliases` with
+  `{ "alias": "sales@company.com", "mailbox": "priya@company.com" }`, and
+  `DELETE /api/workspace/aliases/{aliasId}`. The alias must be on a verified domain of the
+  company and must not already be used by a mailbox, login, or alias. Aliases are recorded in the
+  database only. Mail to an alias is not routed until Stalwart routing is connected.
+- `GET /api/workspace/account` → `profile`, `company`, `security`.
+  `PUT /api/workspace/account` with any of `name`, `phone`, or `currentPassword` + `newPassword`.
+  If the password changes, the response includes a new `token`.
+- `POST /api/workspace/team/invite` with `{ "email": "priya@company.com", "name": "Priya Shah" }`
+  runs the same checks as `POST /api/mailboxes` (verified domain, plan limit), creates the mailbox
+  and login, saves the name, and returns a one-time `temporaryPassword`. No email is sent.
+
+### Employee webmail
+
+- `GET /api/webmail/folders` → `folders[]` (`id`, `name`, `total`, `unread`), `views` (starred,
+  important), and `labels[]`.
+- `POST /api/mail/list` and `POST /api/mail/read` now also return `isRead`, `isStarred`, `isImportant`,
+  and `labels` for each message. Messages stored before this change count as read.
+- `POST /api/mail/update`:
+  ```json
+  { "messageIds": ["msg_..."], "action": "star" }
+  ```
+  `action`: `read`, `unread`, `star`, `unstar`, `important`, `unimportant`, `move` (with `folder`),
+  `delete`, `restore`, `label`, or `unlabel` (with `label`). Up to 200 IDs. `delete` moves messages to
+  Trash; deleting from Trash removes them for good and frees their storage. `restore` returns Trash
+  items to Inbox, or to Sent for your own messages. Only your own messages can be moved to Sent or Drafts.
+- Contacts: `GET /api/webmail/contacts?q=&favorite=true`, `POST` with
+  `{ "name", "email", "phone", "organization", "notes", "favorite" }` (name or email required),
+  `PUT /api/webmail/contacts/{id}` (send only the fields to change), and `DELETE`. Duplicate emails return `409`.
+- Calendar: `GET /api/webmail/calendar/events?from=ISO&to=ISO` (events that overlap the range;
+  without a range it returns up to 500 events starting 30 days back), and `POST` with
+  `{ "title", "startAt", "endAt", "description", "location", "allDay", "color": "#2563eb" }`.
+  `PUT` and `DELETE` take `/api/webmail/calendar/events/{id}`.
+- Settings: `GET /api/webmail/settings` → `displayName`, `email`, `signature`, `preferences`.
+  `PUT` with any of `displayName`, `signature` (up to 5000 characters), and `preferences` (`theme`:
+  system/light/dark, `pageSize`: 10–100, `readingPane`: right/bottom/off, `timezone`,
+  `signatureOnReplies`, `desktopNotifications`, `markReadOnOpen`, `conversationView`).
+
+### Support enquiries (landing page)
+
+- `POST /api/support` (public, used by the `/support` page):
+  ```json
+  { "fullName": "Ananya Kapoor", "email": "ananya@northwind.in", "companyName": "Northwind", "phone": "+91 98765 43210",
+    "enquiryType": "sales", "subject": "Moving 25 mailboxes", "message": "..." , "website": "" }
+  ```
+  `enquiryType` is `sales`, `technical`, `dns`, `billing`, or `other`. `companyName` and `phone` are optional.
+  `website` is a hidden spam trap: if it is filled, the response is `201` but nothing is stored.
+  Invalid input returns `400` with an `errors` object keyed by field. Limits: 5 per IP per 10 minutes, 5 per email per hour (`429`).
+  Success returns `201` with a `reference`. No email is sent; enquiries are read through the admin endpoint.
+- `GET /api/admin/support?status=new|in_progress|resolved|spam&type=&q=` (super admin) returns `counts` by status and `enquiries`.
+- `PUT /api/admin/support/{id}` with `{ "status": "in_progress" }` (super admin), recorded in the activity log as `support.status`.
+
+### New tables and columns
+
+The API creates these automatically on first use (`CREATE TABLE IF NOT EXISTS` and add-column-if-missing).
+To apply them by hand first, run `database/migrations/2026-11-28-panel-apis.sql`.
+
+- `users`: `token_version`, `last_login_at`, `password_changed_at`, `phone`
+- `messages`: `is_read`, `is_starred`, `is_important`, `labels`, `updated_at`
+- New tables: `revoked_tokens`, `contacts`, `calendar_events`, `user_settings`, `platform_settings`,
+  `support_enquiries` (see `database/migrations/2026-11-28-support-enquiries.sql`)
+- Now used: `audit_logs` and `mailbox_aliases`
 
 ## Environment and database requirements
 

@@ -6,6 +6,8 @@ const visit = [
   { href: "/", label: "Home" },
   { href: "/features", label: "Features" },
   { href: "/pricing", label: "Pricing" },
+  { href: "/docs", label: "Documentation" },
+  { href: "/support", label: "Support" },
 ];
 
 const service = [

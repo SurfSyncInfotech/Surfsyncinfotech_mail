@@ -2,6 +2,7 @@ import type { RowDataPacket } from "mysql2";
 import { prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
+import { sessionActive } from "@/lib/session";
 import { readAuthToken } from "@/lib/token";
 
 type CompanyRow = RowDataPacket & {
@@ -44,6 +45,9 @@ async function companyAdmin(request: Request) {
     return { error: Response.json({ success: false, message: "Only a Company Admin can view this dashboard" }, { status: 403 }) };
   }
   await prepareAuth();
+  if (!(await sessionActive(token, request))) {
+    return { error: Response.json({ success: false, message: "This session has ended. Log in again." }, { status: 401 }) };
+  }
   await prepareCompanies();
   const pool = getPool();
   const [usedBytes] = await pool.query<RowDataPacket[]>(

@@ -45,3 +45,6 @@ next-env.d.ts
 
 # local Postman collection (contains the owner login)
 /postman
+
+# local database backups (contain password hashes)
+/*_backup*.sql

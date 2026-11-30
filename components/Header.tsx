@@ -10,6 +10,8 @@ import { buttonClass, shellClass } from "@/components/chrome";
 const NAV = [
   { href: "/features", label: "Features" },
   { href: "/pricing", label: "Pricing" },
+  { href: "/docs", label: "Docs" },
+  { href: "/support", label: "Support" },
 ] as const;
 
 function MenuIcon() {

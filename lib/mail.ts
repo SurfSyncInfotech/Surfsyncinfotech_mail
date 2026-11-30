@@ -3,7 +3,9 @@ import type { RowDataPacket } from "mysql2";
 import { prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
+import { addColumnIfMissing } from "@/lib/schema-helpers";
 import { getStalwartSmtpConfig, sendStalwartSmtpEmail, type StalwartSmtpConfig } from "@/lib/stalwart-smtp";
+import { sessionActive } from "@/lib/session";
 import { readAuthToken } from "@/lib/token";
 
 const FOLDERS = ["inbox", "sent", "drafts", "trash", "spam"] as const;
@@ -29,6 +31,10 @@ type MessageRow = RowDataPacket & {
   subject: string;
   body: string;
   created_at: Date;
+  is_read?: number | null;
+  is_starred?: number | null;
+  is_important?: number | null;
+  labels?: string | string[] | null;
 };
 
 const sends = new Map<string, number[]>();
@@ -55,6 +61,10 @@ function present(row: MessageRow, includeBody: boolean) {
     to: row.to_email,
     subject: row.subject,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    isRead: Boolean(row.is_read),
+    isStarred: Boolean(row.is_starred),
+    isImportant: Boolean(row.is_important),
+    labels: messageLabels(row.labels),
   };
   if (includeBody) view.body = row.body;
   return view;
@@ -81,9 +91,28 @@ async function ensureMail() {
       KEY messages_box (mailbox, folder, created_at)
     )
   `);
+  // Webmail flags. Messages that existed before this column count as already read.
+  if (await addColumnIfMissing("messages", "is_read", "TINYINT(1) NOT NULL DEFAULT 0")) {
+    await pool.query("UPDATE messages SET is_read = 1");
+  }
+  await addColumnIfMissing("messages", "is_starred", "TINYINT(1) NOT NULL DEFAULT 0");
+  await addColumnIfMissing("messages", "is_important", "TINYINT(1) NOT NULL DEFAULT 0");
+  await addColumnIfMissing("messages", "labels", "JSON NULL");
+  await addColumnIfMissing("messages", "updated_at", "DATETIME(3) NULL");
 }
 
-function prepareMail() {
+export function messageLabels(value: string | string[] | null | undefined) {
+  if (!value) return [] as string[];
+  if (Array.isArray(value)) return value.filter((item) => typeof item === "string");
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function prepareMail() {
   if (!ready) {
     ready = ensureMail().catch((error) => {
       ready = null;
@@ -103,6 +132,9 @@ async function employeeMailbox(request: Request) {
     return { error: Response.json({ success: false, message: "Only an employee can use this mailbox" }, { status: 403 }) };
   }
   await prepareMail();
+  if (!(await sessionActive(token, request))) {
+    return { error: Response.json({ success: false, message: "This session has ended. Log in again." }, { status: 401 }) };
+  }
   const pool = getPool();
   const [users] = await pool.query<UserRow[]>("SELECT email, company_id FROM users WHERE email = ? AND role = 'employee' LIMIT 1", [token.email]);
   const user = users[0];
@@ -152,7 +184,7 @@ export async function listMail(request: Request) {
     return { status: 400, body: { success: false, message: "folder must be inbox, sent, drafts, trash, or spam" } };
   }
   const [rows] = await getPool().query<MessageRow[]>(
-    "SELECT id, mailbox, folder, from_email, to_email, subject, created_at FROM messages WHERE mailbox = ? AND folder = ? ORDER BY created_at DESC",
+    "SELECT id, mailbox, folder, from_email, to_email, subject, created_at, is_read, is_starred, is_important, labels FROM messages WHERE mailbox = ? AND folder = ? ORDER BY created_at DESC",
     [owner.mailbox.email, folder],
   );
   const messages = rows.map((row) => present(row, false));
@@ -166,7 +198,7 @@ export async function readMail(request: Request) {
   if ("error" in parsed && parsed.error) return { status: parsed.error.status, body: await parsed.error.json() };
   const messageId = clean(parsed.body.messageId, 80);
   const [rows] = await getPool().query<MessageRow[]>(
-    "SELECT id, mailbox, folder, from_email, to_email, subject, body, created_at FROM messages WHERE id = ? AND mailbox = ? LIMIT 1",
+    "SELECT id, mailbox, folder, from_email, to_email, subject, body, created_at, is_read, is_starred, is_important, labels FROM messages WHERE id = ? AND mailbox = ? LIMIT 1",
     [messageId, owner.mailbox.email],
   );
   const message = rows[0];
@@ -234,7 +266,7 @@ export async function sendMail(request: Request) {
   try {
     await connection.beginTransaction();
     await connection.query(
-      "INSERT INTO messages (id, mailbox, folder, from_email, to_email, subject, body, created_at) VALUES (?, ?, 'sent', ?, ?, ?, ?, ?)",
+      "INSERT INTO messages (id, mailbox, folder, from_email, to_email, subject, body, is_read, created_at) VALUES (?, ?, 'sent', ?, ?, ?, ?, 1, ?)",
       [sentId, owner.mailbox.email, owner.mailbox.email, to, subject, text, now],
     );
     const senderBytes = mailboxUsed + bytes;

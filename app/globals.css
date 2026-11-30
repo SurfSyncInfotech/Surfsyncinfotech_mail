@@ -16,6 +16,10 @@
   --mark: #0b1220;
   --error: #9f1239;
   --font-jakarta: "Plus Jakarta Sans", sans-serif;
+  /* Documentation page: white page, light-blue panels */
+  --doc-card: #eef4ff;
+  --doc-card-line: #d3e0fa;
+  --doc-chip: #ffffff;
 }
 
 @theme inline {
@@ -33,6 +37,9 @@
   --color-pill-text: var(--pill-text);
   --color-mark: var(--mark);
   --color-error: var(--error);
+  --color-doc-card: var(--doc-card);
+  --color-doc-card-line: var(--doc-card-line);
+  --color-doc-chip: var(--doc-chip);
   --font-sans: var(--font-jakarta);
 }
 
@@ -56,6 +63,9 @@ html.dark {
   --pill: #1c2a44;
   --pill-text: #dbeafe;
   --mark: #0b1220;
+  --doc-card: #15223b;
+  --doc-card-line: #263b5f;
+  --doc-chip: #0f1828;
 }
 
 html.dark body.page-wash {

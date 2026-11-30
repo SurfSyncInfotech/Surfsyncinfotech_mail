@@ -3,6 +3,7 @@ import type { RowDataPacket } from "mysql2";
 import { hashPassword, prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
+import { sessionActive } from "@/lib/session";
 import { readAuthToken } from "@/lib/token";
 
 type CompanyRow = RowDataPacket & {
@@ -71,6 +72,9 @@ async function companyAdmin(request: Request) {
     return { error: Response.json({ success: false, message: "Only a Company Admin can manage mailboxes" }, { status: 403 }) };
   }
   await prepareMailboxes();
+  if (!(await sessionActive(token, request))) {
+    return { error: Response.json({ success: false, message: "This session has ended. Log in again." }, { status: 401 }) };
+  }
   const pool = getPool();
   const [users] = await pool.query<UserRow[]>(
     "SELECT id, email, role, company_id FROM users WHERE email = ? AND role = 'company_admin' LIMIT 1",
@@ -100,9 +104,11 @@ async function readBody(request: Request) {
   }
 }
 
-async function parsedEmail(request: Request) {
+async function parsedEmail(
+  request: Request,
+): Promise<{ error: Response } | { error?: undefined; email: NonNullable<ReturnType<typeof parseEmail>>; company: CompanyRow }> {
   const parsed = await readBody(request);
-  if ("error" in parsed && parsed.error) return parsed;
+  if ("error" in parsed && parsed.error) return { error: parsed.error };
   const owner = await companyAdmin(request);
   if ("error" in owner && owner.error) return { error: Response.json(await owner.error.json(), { status: owner.error.status }) };
   const email = parseEmail(parsed.body.email);

@@ -9,7 +9,7 @@ import { superAdminGate } from "@/lib/guard";
  * Authorization: Bearer <super_admin_token>
  */
 export async function POST(request: Request) {
-  const denied = superAdminGate(request);
+  const denied = await superAdminGate(request);
   if (denied) return denied;
 
   try {

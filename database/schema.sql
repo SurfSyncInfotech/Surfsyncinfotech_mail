@@ -17,7 +17,21 @@ CREATE TABLE IF NOT EXISTS users (
   created_at DATETIME(3) NOT NULL,
   updated_at DATETIME(3) NOT NULL,
   company_id VARCHAR(32) NULL,
+  token_version INT NOT NULL DEFAULT 0,
+  last_login_at DATETIME(3) NULL,
+  password_changed_at DATETIME(3) NULL,
+  phone VARCHAR(20) NULL,
   UNIQUE KEY users_email (email)
+);
+
+-- One row per logged-out token, kept until the token would have expired.
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  token_hash CHAR(64) NOT NULL PRIMARY KEY,
+  user_id VARCHAR(32) NOT NULL,
+  expires_at DATETIME(3) NOT NULL,
+  created_at DATETIME(3) NOT NULL,
+  KEY revoked_user (user_id),
+  KEY revoked_expiry (expires_at)
 );
 
 CREATE TABLE IF NOT EXISTS password_resets (
@@ -132,7 +146,81 @@ CREATE TABLE IF NOT EXISTS messages (
   subject VARCHAR(200) NOT NULL,
   body MEDIUMTEXT NOT NULL,
   created_at DATETIME(3) NOT NULL,
+  is_read TINYINT(1) NOT NULL DEFAULT 0,
+  is_starred TINYINT(1) NOT NULL DEFAULT 0,
+  is_important TINYINT(1) NOT NULL DEFAULT 0,
+  labels JSON NULL,
+  updated_at DATETIME(3) NULL,
   KEY messages_box (mailbox, folder, created_at)
+);
+
+-- Webmail contacts, one list per user.
+CREATE TABLE IF NOT EXISTS contacts (
+  id VARCHAR(32) NOT NULL PRIMARY KEY,
+  user_id VARCHAR(32) NOT NULL,
+  company_id VARCHAR(32) NULL,
+  name VARCHAR(120) NOT NULL,
+  email VARCHAR(160) NULL,
+  phone VARCHAR(20) NULL,
+  organization VARCHAR(120) NULL,
+  notes TEXT NULL,
+  favorite TINYINT(1) NOT NULL DEFAULT 0,
+  created_at DATETIME(3) NOT NULL,
+  updated_at DATETIME(3) NOT NULL,
+  KEY contacts_user (user_id, name),
+  KEY contacts_email (user_id, email)
+);
+
+-- Webmail calendar events, one calendar per user.
+CREATE TABLE IF NOT EXISTS calendar_events (
+  id VARCHAR(32) NOT NULL PRIMARY KEY,
+  user_id VARCHAR(32) NOT NULL,
+  company_id VARCHAR(32) NULL,
+  title VARCHAR(200) NOT NULL,
+  description TEXT NULL,
+  location VARCHAR(200) NULL,
+  start_at DATETIME(3) NOT NULL,
+  end_at DATETIME(3) NOT NULL,
+  all_day TINYINT(1) NOT NULL DEFAULT 0,
+  color VARCHAR(20) NULL,
+  created_at DATETIME(3) NOT NULL,
+  updated_at DATETIME(3) NOT NULL,
+  KEY events_user_time (user_id, start_at)
+);
+
+-- Webmail signature and preferences.
+CREATE TABLE IF NOT EXISTS user_settings (
+  user_id VARCHAR(32) NOT NULL PRIMARY KEY,
+  signature TEXT NULL,
+  preferences JSON NULL,
+  updated_at DATETIME(3) NOT NULL
+);
+
+-- Messages sent from the public Support page.
+CREATE TABLE IF NOT EXISTS support_enquiries (
+  id VARCHAR(32) NOT NULL PRIMARY KEY,
+  full_name VARCHAR(120) NOT NULL,
+  email VARCHAR(160) NOT NULL,
+  company_name VARCHAR(160) NULL,
+  phone VARCHAR(20) NULL,
+  enquiry_type VARCHAR(20) NOT NULL,
+  subject VARCHAR(200) NOT NULL,
+  message TEXT NOT NULL,
+  status ENUM('new','in_progress','resolved','spam') NOT NULL DEFAULT 'new',
+  ip_address VARCHAR(45) NULL,
+  user_agent VARCHAR(500) NULL,
+  created_at DATETIME(3) NOT NULL,
+  updated_at DATETIME(3) NOT NULL,
+  KEY support_status (status, created_at),
+  KEY support_email (email, created_at)
+);
+
+-- Super Admin platform settings (key/value).
+CREATE TABLE IF NOT EXISTS platform_settings (
+  setting_key VARCHAR(80) NOT NULL PRIMARY KEY,
+  setting_value JSON NOT NULL,
+  updated_by VARCHAR(32) NULL,
+  updated_at DATETIME(3) NOT NULL
 );
 
 -- Missing tables from PRD

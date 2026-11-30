@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import type { AuthRole } from "@/lib/auth";
 
-export type AuthToken = { sub: string; email: string; role: AuthRole; exp: number };
+export type AuthToken = { sub: string; email: string; role: AuthRole; exp: number; ver?: number };
 
 export function readAuthToken(headerValue: string | null) {
   const secret = process.env.AUTH_JWT_SECRET ?? "";

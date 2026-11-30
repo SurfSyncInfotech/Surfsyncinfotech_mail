@@ -1,5 +1,7 @@
 import { changePlan } from "@/lib/catalog";
 import { authConfigured } from "@/lib/auth";
+import { audit } from "@/lib/audit";
+import { sessionActive } from "@/lib/session";
 import { readAuthToken } from "@/lib/token";
 
 export async function POST(request: Request) {
@@ -13,6 +15,13 @@ export async function POST(request: Request) {
   if (token.role !== "super_admin") {
     return Response.json({ success: false, message: "Only a Super Admin can change plans" }, { status: 403 });
   }
+  try {
+    if (!(await sessionActive(token, request))) {
+      return Response.json({ success: false, message: "This session has ended. Log in again." }, { status: 401 });
+    }
+  } catch {
+    return Response.json({ success: false, message: "Plans service error" }, { status: 500 });
+  }
   let body: Record<string, unknown> = {};
   const raw = await request.text();
   if (raw.length) {
@@ -24,6 +33,17 @@ export async function POST(request: Request) {
   }
   try {
     const result = await changePlan(body);
+    if (result.status < 300) {
+      const plan = (result.body as { plan?: { planId?: string } }).plan;
+      await audit(request, {
+        userId: token.sub,
+        companyId: null,
+        action: `plan.${String(body.action ?? "").toLowerCase()}`,
+        entityType: "plan",
+        entityId: plan?.planId ?? null,
+        newValues: { ...body },
+      });
+    }
     return Response.json(result.body, { status: result.status });
   } catch {
     return Response.json({ success: false, message: "Plans service error" }, { status: 500 });

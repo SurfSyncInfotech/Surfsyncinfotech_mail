@@ -4,7 +4,7 @@ import { superAdminGate } from "@/lib/guard";
 type Context = { params: Promise<{ paymentId: string }> };
 
 export async function GET(request: Request, context: Context) {
-  const denied = superAdminGate(request);
+  const denied = await superAdminGate(request);
   if (denied) return denied;
   const { paymentId } = await context.params;
   try {

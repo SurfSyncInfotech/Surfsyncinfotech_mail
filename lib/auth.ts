@@ -2,6 +2,7 @@ import { createHmac, randomBytes, scrypt, timingSafeEqual } from "crypto";
 import { promisify } from "util";
 import type { RowDataPacket } from "mysql2";
 import { getPool, mysqlConfigured } from "@/lib/db";
+import { addColumnIfMissing } from "@/lib/schema-helpers";
 
 const scryptAsync = promisify(scrypt);
 const TOKEN_HOURS = 12;
@@ -15,6 +16,8 @@ type UserRow = RowDataPacket & {
   email: string;
   password_hash: string;
   role: AuthRole;
+  token_version?: number | null;
+  company_id?: string | null;
 };
 
 type ResetRow = RowDataPacket & {
@@ -38,7 +41,7 @@ function validEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
-function validPassword(value: unknown): value is string {
+export function validPassword(value: unknown): value is string {
   return typeof value === "string" && value.length >= 8 && value.length <= 72 && /[A-Za-z]/.test(value) && /\d/.test(value);
 }
 
@@ -48,7 +51,7 @@ export async function hashPassword(password: string) {
   return `${salt}:${hash.toString("hex")}`;
 }
 
-async function checkPassword(password: string, stored: string) {
+export async function checkPassword(password: string, stored: string) {
   const [salt, hash] = stored.split(":");
   if (!salt || !hash) return false;
   const actual = (await scryptAsync(password, salt, 64)) as Buffer;
@@ -65,12 +68,19 @@ function present(user: UserRow) {
   return { userId: user.id, name: user.name, email: user.email, role: user.role };
 }
 
-function signToken(user: UserRow) {
+export function signToken(user: { id: string; email: string; role: AuthRole; token_version?: number | null }) {
   const secret = process.env.AUTH_JWT_SECRET ?? "";
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
   const payload = Buffer.from(
-    JSON.stringify({ sub: user.id, email: user.email, role: user.role, iat: now, exp: now + TOKEN_HOURS * 60 * 60 }),
+    JSON.stringify({
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+      ver: Number(user.token_version || 0),
+      iat: now,
+      exp: now + TOKEN_HOURS * 60 * 60,
+    }),
   ).toString("base64url");
   const signature = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
   return `${header}.${payload}.${signature}`;
@@ -101,6 +111,22 @@ async function ensureTables() {
       KEY resets_user (user_id)
     )
   `);
+  // Session controls: token_version ends every session of a user; revoked_tokens ends one token (logout).
+  await addColumnIfMissing("users", "company_id", "VARCHAR(32) NULL");
+  await addColumnIfMissing("users", "token_version", "INT NOT NULL DEFAULT 0");
+  await addColumnIfMissing("users", "last_login_at", "DATETIME(3) NULL");
+  await addColumnIfMissing("users", "password_changed_at", "DATETIME(3) NULL");
+  await addColumnIfMissing("users", "phone", "VARCHAR(20) NULL");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+      token_hash CHAR(64) NOT NULL PRIMARY KEY,
+      user_id VARCHAR(32) NOT NULL,
+      expires_at DATETIME(3) NOT NULL,
+      created_at DATETIME(3) NOT NULL,
+      KEY revoked_user (user_id),
+      KEY revoked_expiry (expires_at)
+    )
+  `);
   const email = (process.env.SUPER_ADMIN_EMAIL ?? "").trim().toLowerCase();
   const password = process.env.SUPER_ADMIN_PASSWORD ?? "";
   if (!email || !validPassword(password)) return;
@@ -114,7 +140,12 @@ async function ensureTables() {
 }
 
 export function prepareAuth() {
-  if (!ready) ready = ensureTables();
+  if (!ready) {
+    ready = ensureTables().catch((error) => {
+      ready = null;
+      throw error;
+    });
+  }
   return ready;
 }
 
@@ -144,10 +175,27 @@ export async function loginAccount(body: Record<string, unknown>) {
   const password = typeof body.password === "string" ? body.password : "";
   await prepareAuth();
   const pool = getPool();
-  const [rows] = await pool.query<UserRow[]>("SELECT id, name, email, password_hash, role FROM users WHERE email = ? LIMIT 1", [email]);
+  const [rows] = await pool.query<UserRow[]>(
+    "SELECT id, name, email, password_hash, role, token_version, company_id FROM users WHERE email = ? LIMIT 1",
+    [email],
+  );
   const user = rows[0];
   const matches = await checkPassword(password, user?.password_hash ?? (await hashPassword("dummy-password")));
   if (!user || !matches || !password) return { status: 401, body: { success: false, message: "Email or password is incorrect" } };
+  if (user.role === "employee") {
+    // An employee of a suspended company, or with a suspended mailbox, cannot open a session.
+    const [blocked] = await pool.query<RowDataPacket[]>(
+      `SELECT c.status AS company_status, m.status AS mailbox_status
+       FROM companies c LEFT JOIN mailboxes m ON m.company_id = c.id AND m.email = ?
+       WHERE c.id = ? LIMIT 1`,
+      [user.email, user.company_id ?? ""],
+    );
+    const row = blocked[0];
+    if (!row || row.company_status !== "active" || (row.mailbox_status && row.mailbox_status !== "active")) {
+      return { status: 403, body: { success: false, message: "This mailbox is suspended. Contact your company admin." } };
+    }
+  }
+  await pool.query("UPDATE users SET last_login_at = ? WHERE id = ?", [new Date(), user.id]);
   return { status: 200, body: { success: true, message: "Login successful", token: signToken(user), user: present(user) } };
 }
 
@@ -178,7 +226,11 @@ export async function resetPassword(body: Record<string, unknown>) {
       return { status: 400, body: { success: false, message: "New password must be different from the current password" } };
     }
     const now = new Date();
-    await pool.query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", [await hashPassword(password), now, user.id]);
+    // A password reset also ends every existing session for this user.
+    await pool.query(
+      "UPDATE users SET password_hash = ?, token_version = token_version + 1, password_changed_at = ?, updated_at = ? WHERE id = ?",
+      [await hashPassword(password), now, now, user.id],
+    );
     await pool.query("UPDATE password_resets SET used_at = ? WHERE id = ?", [now, reset.id]);
     return { status: 200, body: { success: true, message: "Password updated" } };
   }
