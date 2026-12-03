@@ -5,8 +5,8 @@ import { Suspense, type ReactNode } from "react";
 import { ButtonLink, Container, PageIntro } from "@/components/chrome";
 import { SupportForm } from "@/components/SupportForm";
 import { readPlatformSettings } from "@/lib/admin-panel";
-import { formatInr } from "@/lib/format";
-import { plans } from "@/lib/plans";
+import { formatPrice } from "@/lib/format";
+import { getPublicPlans } from "@/lib/public-plans";
 
 export const metadata: Metadata = {
   title: "Support",
@@ -17,7 +17,11 @@ export const metadata: Metadata = {
 const REPLY_TIME = "Replies by email, usually within one business day.";
 const SUPPORT_SCOPE = "DNS records, mailboxes, webmail, sign-in, and anything that stopped working.";
 
-const cheapest = Math.min(...plans.map((plan) => plan.priceMonthlyInr));
+/** Lowest monthly price among the plans currently on sale. */
+async function CheapestPlan() {
+  const plans = await getPublicPlans();
+  return plans.length ? <>Plans from {formatPrice(Math.min(...plans.map((plan) => plan.priceMonthlyInr)))} a month, plus GST.</> : <>See our plans.</>;
+}
 
 function Icon({ children, dark }: { children: ReactNode; dark?: boolean }) {
   return (
@@ -121,7 +125,7 @@ function ContactCards({ salesEmail, supportEmail }: { salesEmail: string; suppor
             <EmailLine dark address={salesEmail} fallback="Choose Sales enquiry in the form." />
           </Row>
           <Row dark icon={<RupeeGlyph />}>
-            Plans from {formatInr(cheapest)} a month, plus GST.{" "}
+            <CheapestPlan />{" "}
             <Link href="/pricing" className="font-semibold text-white underline-offset-4 hover:underline">
               See plans
             </Link>

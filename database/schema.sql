@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS plans (
   was_monthly_inr INT NOT NULL,
   off_percent INT NOT NULL,
   featured TINYINT(1) NOT NULL,
+  sort_order INT NOT NULL DEFAULT 0,
   created_at DATETIME(3) NOT NULL,
   updated_at DATETIME(3) NOT NULL,
   UNIQUE KEY plans_name (name)
@@ -117,9 +118,9 @@ CREATE TABLE IF NOT EXISTS onboarding_records (
 
 CREATE TABLE IF NOT EXISTS orders (
   id VARCHAR(40) NOT NULL PRIMARY KEY,
-  plan_id VARCHAR(20) NOT NULL,
-  plan_name VARCHAR(40) NOT NULL,
-  amount_inr INT NOT NULL,
+  plan_id VARCHAR(32) NOT NULL,
+  plan_name VARCHAR(120) NOT NULL,
+  amount_inr DECIMAL(12,2) NOT NULL,
   gst_paise INT NOT NULL,
   amount_paise INT NOT NULL,
   currency CHAR(3) NOT NULL,
@@ -134,6 +135,8 @@ CREATE TABLE IF NOT EXISTS orders (
   razorpay_payment_id VARCHAR(40) NULL,
   created_at DATETIME(3) NOT NULL,
   paid_at DATETIME(3) NULL,
+  mailbox_limit INT NULL,
+  storage_gb INT NULL,
   UNIQUE KEY orders_razorpay (razorpay_order_id)
 );
 
@@ -150,8 +153,19 @@ CREATE TABLE IF NOT EXISTS messages (
   is_starred TINYINT(1) NOT NULL DEFAULT 0,
   is_important TINYINT(1) NOT NULL DEFAULT 0,
   labels JSON NULL,
+  folder_id VARCHAR(32) NULL,
   updated_at DATETIME(3) NULL,
   KEY messages_box (mailbox, folder, created_at)
+);
+
+-- Labels for real mail-server messages (webmail with STALWART_SYNC=on), linked by mailbox and message id.
+CREATE TABLE IF NOT EXISTS mail_labels (
+  mailbox VARCHAR(160) NOT NULL,
+  message_id VARCHAR(64) NOT NULL,
+  label VARCHAR(40) NOT NULL,
+  created_at DATETIME(3) NOT NULL,
+  PRIMARY KEY (mailbox, message_id, label),
+  KEY mail_labels_box (mailbox, label)
 );
 
 -- Webmail contacts, one list per user.
@@ -183,6 +197,8 @@ CREATE TABLE IF NOT EXISTS calendar_events (
   end_at DATETIME(3) NOT NULL,
   all_day TINYINT(1) NOT NULL DEFAULT 0,
   color VARCHAR(20) NULL,
+  attendees JSON NULL,
+  sequence INT NOT NULL DEFAULT 0,
   created_at DATETIME(3) NOT NULL,
   updated_at DATETIME(3) NOT NULL,
   KEY events_user_time (user_id, start_at)
@@ -291,6 +307,24 @@ CREATE TABLE IF NOT EXISTS mailbox_aliases (
   FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS webmail_labels (
+  id VARCHAR(32) NOT NULL PRIMARY KEY,
+  user_id VARCHAR(32) NOT NULL,
+  name VARCHAR(40) NOT NULL,
+  color VARCHAR(20) NULL,
+  created_at DATETIME(3) NOT NULL,
+  updated_at DATETIME(3) NOT NULL,
+  UNIQUE KEY webmail_labels_name (user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS webmail_folders (
+  id VARCHAR(32) NOT NULL PRIMARY KEY,
+  mailbox VARCHAR(160) NOT NULL,
+  name VARCHAR(60) NOT NULL,
+  created_at DATETIME(3) NOT NULL,
+  UNIQUE KEY webmail_folders_name (mailbox, name)
+);
+
 -- Routing configurations per domain/mailbox
 CREATE TABLE IF NOT EXISTS email_forwarding_rules (
   id VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -298,6 +332,7 @@ CREATE TABLE IF NOT EXISTS email_forwarding_rules (
   mailbox_id VARCHAR(32) NULL,
   source_pattern VARCHAR(200) NOT NULL,
   destination_email VARCHAR(160) NOT NULL,
+  keep_copy TINYINT(1) NOT NULL DEFAULT 1,
   status ENUM('active','suspended') NOT NULL DEFAULT 'active',
   created_at DATETIME(3) NOT NULL,
   updated_at DATETIME(3) NOT NULL,
@@ -369,6 +404,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   status ENUM('unread','read','archived') NOT NULL DEFAULT 'unread',
   priority ENUM('low','normal','high','urgent') NOT NULL DEFAULT 'normal',
   action_url VARCHAR(500) NULL,
+  data JSON NULL,
   created_at DATETIME(3) NOT NULL,
   read_at DATETIME(3) NULL,
   KEY notifications_user (user_id),

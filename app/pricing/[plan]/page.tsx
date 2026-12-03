@@ -3,20 +3,34 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
 import { ButtonLink, Container, PageIntro } from "@/components/chrome";
-import { formatInr, formatInrPaise, formatStorage } from "@/lib/format";
-import { getPlan, GST_PERCENT, monthlyGstPaise, monthlyTotalPaise, plans, type Plan } from "@/lib/plans";
+import { formatInr, formatInrPaise, formatPrice, formatStorage } from "@/lib/format";
+import { GST_PERCENT, hasDiscount, monthlyGstPaise, monthlyTotalPaise, plans as builtInPlans, type Plan } from "@/lib/plans";
+import { findPlanForPage, getPublicPlan, getPublicPlans } from "@/lib/public-plans";
 
-const story: Record<
-  Plan["id"],
-  {
-    image: string;
-    imageAlt: string;
-    aside: string;
-    asideAlt: string;
-    body: string[];
-    day: string;
-  }
-> = {
+type Story = {
+  image: string;
+  imageAlt: string;
+  aside: string;
+  asideAlt: string;
+  body: string[];
+  day: string;
+};
+
+/** Text and photos for a plan the Super Admin added (the four original plans have their own below). */
+function defaultStory(plan: Plan): Story {
+  return {
+    image: "/mail-desk.jpg",
+    imageAlt: "A working desk with a laptop and a notebook",
+    aside: "/mail-window.jpg",
+    asideAlt: "A quiet room with a window, used as a place to read mail",
+    day: "Who it fits",
+    body: [
+      `${plan.mailboxes} ${plan.mailboxes === 1 ? "mailbox" : "mailboxes"}, ${formatStorage(plan.storagePerMailboxGb)} each.${plan.suits ? ` ${plan.suits}` : ""}`,
+    ],
+  };
+}
+
+const story: Record<string, Story> = {
   desk: {
     image: "/mail-together.jpg",
     imageAlt: "A principal and a colleague reading mail together on a laptop",
@@ -51,15 +65,17 @@ const story: Record<
   },
 };
 
-export function generateStaticParams() {
-  return plans.map((plan) => ({ plan: plan.id }));
+export async function generateStaticParams() {
+  // Plans the Super Admin adds later are rendered on first visit.
+  const plans = await getPublicPlans();
+  return (plans.length ? plans : builtInPlans).map((plan) => ({ plan: plan.id }));
 }
 
 type Props = { params: Promise<{ plan: string }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { plan: id } = await params;
-  const plan = getPlan(id);
+  const plan = await getPublicPlan(id);
   return { title: plan ? plan.name : "Plan" };
 }
 
@@ -86,10 +102,11 @@ export default function PlanPage({ params }: Props) {
 
 async function PlanBody({ params }: Props) {
   const { plan: id } = await params;
-  const plan = getPlan(id);
+  const plans = await getPublicPlans();
+  const plan = plans.find((item) => item.id === id) ?? (await findPlanForPage(id));
   if (!plan) notFound();
 
-  const copy = story[plan.id];
+  const copy = story[plan.id] ?? defaultStory(plan);
   const others = plans.filter((item) => item.id !== plan.id);
 
   return (
@@ -98,8 +115,8 @@ async function PlanBody({ params }: Props) {
         crumb={plan.name}
         parents={[{ href: "/pricing", label: "Pricing" }]}
         eyebrow={`${plan.name} plan`}
-        title={plan.suits}
-        lead={`${formatInr(plan.priceMonthlyInr)} a month, plus GST ${GST_PERCENT}% (${formatInrPaise(monthlyGstPaise(plan))}). You pay ${formatInrPaise(monthlyTotalPaise(plan))} each month. ${plan.mailboxes} mailboxes, each with ${formatStorage(plan.storagePerMailboxGb)} of its own.`}
+        title={plan.suits || `${plan.name} plan`}
+        lead={`${formatPrice(plan.priceMonthlyInr)} a month, plus GST ${GST_PERCENT}% (${formatInrPaise(monthlyGstPaise(plan))}). You pay ${formatInrPaise(monthlyTotalPaise(plan))} each month. ${plan.mailboxes} mailboxes, each with ${formatStorage(plan.storagePerMailboxGb)} of its own.`}
       >
         <ButtonLink href={`/checkout/${plan.id}`}>
           Continue with {plan.name}
@@ -121,8 +138,10 @@ async function PlanBody({ params }: Props) {
               Monthly price
             </dt>
             <dd className="mt-2 text-[2rem] font-bold tracking-[-0.03em] text-ink tabular-nums">
-              {formatInr(plan.priceMonthlyInr)}
-              <span className="ml-2 text-[15px] font-medium text-faint line-through">{formatInr(plan.wasMonthlyInr)}</span>
+              {formatPrice(plan.priceMonthlyInr)}
+              {hasDiscount(plan) ? (
+                <span className="ml-2 text-[15px] font-medium text-faint line-through">{formatInr(plan.wasMonthlyInr)}</span>
+              ) : null}
             </dd>
             <p className="mt-2 text-[14px] leading-relaxed text-body">
               GST {GST_PERCENT}% {formatInrPaise(monthlyGstPaise(plan))}. You pay {formatInrPaise(monthlyTotalPaise(plan))} each month.
@@ -187,9 +206,11 @@ async function PlanBody({ params }: Props) {
       </figure>
 
       <section className="mt-16 lg:mt-20">
-        <h2 className="text-[2rem] font-bold leading-[1.15] tracking-[-0.03em] text-ink">
-          The other sizes
-        </h2>
+        {others.length ? (
+          <h2 className="text-[2rem] font-bold leading-[1.15] tracking-[-0.03em] text-ink">
+            The other sizes
+          </h2>
+        ) : null}
         <ul className="mt-6 grid gap-4 sm:grid-cols-2">
           {others.map((item) => (
             <li key={item.id} className="rounded-2xl border border-line bg-paper p-6">
@@ -199,7 +220,7 @@ async function PlanBody({ params }: Props) {
               <p className="mt-2 text-[15px] leading-relaxed text-body">{item.suits}</p>
               <p className="mt-4 text-[15px] text-body">
                 <span className="text-[1.35rem] font-semibold tabular-nums text-ink">
-                  {formatInr(item.priceMonthlyInr)}
+                  {formatPrice(item.priceMonthlyInr)}
                 </span>{" "}
                 <span className="text-faint">/ month</span>
               </p>
@@ -219,7 +240,7 @@ async function PlanBody({ params }: Props) {
         </ul>
         <p className="mt-8">
           <Link href="/pricing" className="text-link text-[15px] font-semibold">
-            Compare all three plans
+            Compare all plans
           </Link>
         </p>
       </section>

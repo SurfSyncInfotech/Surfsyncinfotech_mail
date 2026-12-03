@@ -78,4 +78,66 @@ export const preparePanelTables = once(async () => {
       KEY mailbox_aliases_mailbox (mailbox_id)
     )
   `);
+  // Webmail labels: the list each employee manages (name and colour).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS webmail_labels (
+      id VARCHAR(32) NOT NULL PRIMARY KEY,
+      user_id VARCHAR(32) NOT NULL,
+      name VARCHAR(40) NOT NULL,
+      color VARCHAR(20) NULL,
+      created_at DATETIME(3) NOT NULL,
+      updated_at DATETIME(3) NOT NULL,
+      UNIQUE KEY webmail_labels_name (user_id, name)
+    )
+  `);
+  // Custom folders for mail kept in the database (no mail server). With the mail server, folders live in Stalwart.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS webmail_folders (
+      id VARCHAR(32) NOT NULL PRIMARY KEY,
+      mailbox VARCHAR(160) NOT NULL,
+      name VARCHAR(60) NOT NULL,
+      created_at DATETIME(3) NOT NULL,
+      UNIQUE KEY webmail_folders_name (mailbox, name)
+    )
+  `);
+  // Mailbox forwarding rules (company admin). The table may already exist from the earlier migrations.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS email_forwarding_rules (
+      id VARCHAR(32) NOT NULL PRIMARY KEY,
+      domain_id VARCHAR(32) NULL,
+      mailbox_id VARCHAR(32) NULL,
+      source_pattern VARCHAR(200) NOT NULL,
+      destination_email VARCHAR(160) NOT NULL,
+      status ENUM('active','suspended') NOT NULL DEFAULT 'active',
+      created_at DATETIME(3) NOT NULL,
+      updated_at DATETIME(3) NOT NULL,
+      KEY forwarding_domain (domain_id),
+      KEY forwarding_mailbox (mailbox_id)
+    )
+  `);
+  await addColumnIfMissing("email_forwarding_rules", "keep_copy", "TINYINT(1) NOT NULL DEFAULT 1");
+  // Calendar invitations: attendee emails and the iCalendar sequence number (raised on every change sent out).
+  await addColumnIfMissing("calendar_events", "attendees", "JSON NULL");
+  await addColumnIfMissing("calendar_events", "sequence", "INT NOT NULL DEFAULT 0");
+  // In-app notifications for super admins and company admins (new paid orders, workspace ready).
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS notifications (
+      id VARCHAR(32) NOT NULL PRIMARY KEY,
+      user_id VARCHAR(32) NULL,
+      company_id VARCHAR(32) NULL,
+      type VARCHAR(50) NOT NULL,
+      title VARCHAR(200) NOT NULL,
+      message TEXT NOT NULL,
+      status ENUM('unread','read','archived') NOT NULL DEFAULT 'unread',
+      priority ENUM('low','normal','high','urgent') NOT NULL DEFAULT 'normal',
+      action_url VARCHAR(500) NULL,
+      created_at DATETIME(3) NOT NULL,
+      read_at DATETIME(3) NULL,
+      KEY notifications_user (user_id),
+      KEY notifications_company (company_id),
+      KEY notifications_status (status),
+      KEY notifications_date (created_at)
+    )
+  `);
+  await addColumnIfMissing("notifications", "data", "JSON NULL");
 });

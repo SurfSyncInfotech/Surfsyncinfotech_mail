@@ -4,7 +4,9 @@ import { hashPassword, prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
 import { getOrder, type CheckoutOrder } from "@/lib/orders";
+import { findPlanLimits } from "@/lib/catalog";
 import { getPlan } from "@/lib/plans";
+import { notifyNewPaidOrder } from "@/lib/notifications";
 
 type RecordRow = RowDataPacket & {
   payment_id: string;
@@ -138,8 +140,13 @@ async function handoff(record: RecordRow, order: CheckoutOrder, reveal: boolean)
 }
 
 async function createWorkspace(order: CheckoutOrder, reveal: boolean) {
-  const plan = getPlan(order.planId);
-  if (!plan) return { status: 409, body: { success: false, message: "Paid payment is missing mailbox or storage limits" } };
+  // Limits copied onto the order at purchase; older orders fall back to the plan in the database, then the built-in list.
+  const limits =
+    order.mailboxLimit && order.storageGb
+      ? { mailboxes: order.mailboxLimit, storagePerMailboxGb: order.storageGb }
+      : ((await findPlanLimits(order.planId)) ?? getPlan(order.planId) ?? null);
+  if (!limits) return { status: 409, body: { success: false, message: "Paid payment is missing mailbox or storage limits" } };
+  const plan = { id: order.planId, mailboxes: limits.mailboxes, storagePerMailboxGb: limits.storagePerMailboxGb };
   const adminEmail = order.adminEmail.trim().toLowerCase();
   const companyName = order.companyName.trim();
   if (!companyName || !adminEmail || !order.planName) {
@@ -219,6 +226,8 @@ async function createWorkspace(order: CheckoutOrder, reveal: boolean) {
   if (shownPassword) {
     await pool.query("UPDATE onboarding_records SET temp_password = NULL WHERE payment_id = ?", [order.id]);
   }
+  // Tell the super admin (and confirm to the buyer). Runs in the background and can never fail the order.
+  if (saved) void notifyNewPaidOrder(order, saved.company_id, saved.temp_password ?? null);
   return {
     status: 201,
     body: {

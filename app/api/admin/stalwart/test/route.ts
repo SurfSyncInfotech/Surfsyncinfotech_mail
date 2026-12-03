@@ -16,13 +16,7 @@ export async function POST(request: Request) {
       {
         success: false,
         message: "Stalwart is not configured",
-        requiredEnvVars: [
-          "STALWART_HOST",
-          "STALWART_PORT",
-          "STALWART_ADMIN_USERNAME",
-          "STALWART_ADMIN_PASSWORD",
-          "STALWART_USE_HTTPS",
-        ],
+        requiredEnvVars: ["STALWART_SYNC=on", "STALWART_API_URL", "STALWART_ADMIN_USERNAME", "STALWART_ADMIN_PASSWORD"],
       },
       { status: 503 },
     );

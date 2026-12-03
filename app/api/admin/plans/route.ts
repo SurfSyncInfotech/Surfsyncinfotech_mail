@@ -1,4 +1,6 @@
+import { revalidateTag } from "next/cache";
 import { changePlan } from "@/lib/catalog";
+import { PLANS_TAG } from "@/lib/public-plans";
 import { authConfigured } from "@/lib/auth";
 import { audit } from "@/lib/audit";
 import { sessionActive } from "@/lib/session";
@@ -34,6 +36,8 @@ export async function POST(request: Request) {
   try {
     const result = await changePlan(body);
     if (result.status < 300) {
+      // Show the change on the public website straight away (home, pricing, plan and checkout pages).
+      revalidateTag(PLANS_TAG, { expire: 0 });
       const plan = (result.body as { plan?: { planId?: string } }).plan;
       await audit(request, {
         userId: token.sub,

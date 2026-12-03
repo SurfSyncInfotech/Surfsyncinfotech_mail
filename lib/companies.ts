@@ -1,5 +1,6 @@
 import type { RowDataPacket } from "mysql2";
 import { getPool } from "@/lib/db";
+import { setAccountSuspended, stalwartConfigured } from "@/lib/stalwart";
 import { listOrders } from "@/lib/orders";
 
 type CompanyRow = RowDataPacket & {
@@ -182,11 +183,33 @@ export async function setCompanyStatus(body: Record<string, unknown>) {
   await pool.query("UPDATE companies SET status = ?, updated_at = ? WHERE id = ?", [status, now, company.id]);
   await pool.query("UPDATE mailboxes SET status = ? WHERE company_id = ?", [status, company.id]);
   company.status = status;
+  // Suspended mailboxes cannot sign in or send on the mail server; incoming mail is still kept.
+  let mailServer: { updated: number; notOnMailServer: string[]; failed: string[] } | undefined;
+  if (stalwartConfigured()) {
+    mailServer = { updated: 0, notOnMailServer: [], failed: [] };
+    const [boxes] = await pool.query<MailboxRow[]>("SELECT email FROM mailboxes WHERE company_id = ?", [company.id]);
+    for (const box of boxes) {
+      try {
+        const outcome = await setAccountSuspended(box.email, status === "suspended");
+        if (outcome === "missing") mailServer.notOnMailServer.push(box.email);
+        else mailServer.updated += 1;
+      } catch (error) {
+        console.error("[stalwart]", error);
+        mailServer.failed.push(box.email);
+      }
+    }
+  }
   const [domains] = await pool.query<DomainRow[]>("SELECT company_id, domain, verified FROM domains WHERE company_id = ?", [company.id]);
   const [mailboxes] = await pool.query<MailboxRow[]>(
     "SELECT company_id, email, status, used_gb FROM mailboxes WHERE company_id = ? ORDER BY email ASC",
     [company.id],
   );
   const message = status === "suspended" ? "Company suspended" : "Company reactivated";
-  return { status: 200, body: { success: true, message, company: present(company, domains, mailboxes) } };
+  const warning = mailServer?.failed.length
+    ? `The mail server did not update ${mailServer.failed.length} mailbox(es). Send the same request again to retry.`
+    : undefined;
+  return {
+    status: 200,
+    body: { success: true, message, company: present(company, domains, mailboxes), ...(mailServer ? { mailServer } : {}), ...(warning ? { warning } : {}) },
+  };
 }

@@ -3,18 +3,21 @@ import { notFound } from "next/navigation";
 import { Suspense } from "react";
 import { CheckoutView } from "@/components/CheckoutView";
 import { Container } from "@/components/chrome";
-import { formatInr, formatInrPaise, formatStorage } from "@/lib/format";
-import { getPlan, monthlyGstPaise, monthlyTotalPaise, plans } from "@/lib/plans";
+import { formatInrPaise, formatPrice, formatStorage } from "@/lib/format";
+import { monthlyGstPaise, monthlyTotalPaise, plans as builtInPlans } from "@/lib/plans";
+import { findPlanForPage, getPublicPlan, getPublicPlans } from "@/lib/public-plans";
 
-export function generateStaticParams() {
-  return plans.map((plan) => ({ plan: plan.id }));
+export async function generateStaticParams() {
+  // Plans the Super Admin adds later are rendered on first visit.
+  const plans = await getPublicPlans();
+  return (plans.length ? plans : builtInPlans).map((plan) => ({ plan: plan.id }));
 }
 
 type Props = { params: Promise<{ plan: string }> };
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { plan: id } = await params;
-  const plan = getPlan(id);
+  const plan = await getPublicPlan(id);
   return { title: plan ? `Company details · ${plan.name}` : "Company details" };
 }
 
@@ -39,7 +42,7 @@ export default function CheckoutPage({ params }: Props) {
 
 async function CheckoutBody({ params }: Props) {
   const { plan: id } = await params;
-  const plan = getPlan(id);
+  const plan = await findPlanForPage(id);
   if (!plan) notFound();
 
   return (
@@ -48,7 +51,7 @@ async function CheckoutBody({ params }: Props) {
         planId={plan.id}
         planName={plan.name}
         featured={plan.featured}
-        priceLabel={formatInr(plan.priceMonthlyInr)}
+        priceLabel={formatPrice(plan.priceMonthlyInr)}
         gstLabel={formatInrPaise(monthlyGstPaise(plan))}
         totalLabel={formatInrPaise(monthlyTotalPaise(plan))}
         mailboxes={plan.mailboxes}

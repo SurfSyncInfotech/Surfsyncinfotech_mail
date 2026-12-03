@@ -4,6 +4,7 @@ import { checkPassword, hashPassword, signToken, validPassword } from "@/lib/aut
 import { getPool } from "@/lib/db";
 import { day, fail, iso, readJson, text, validPhone, type JsonBody } from "@/lib/http";
 import { companyForUser, requireCompanyAdmin, requireSession, revokeToken, type CompanyRecord, type SessionUser } from "@/lib/session";
+import { setAccountPassword, stalwartConfigured, StalwartError } from "@/lib/stalwart";
 
 type MailboxRow = RowDataPacket & {
   id: string;
@@ -127,6 +128,15 @@ async function applyPasswordChange(
   }
   if (await checkPassword(next, String(stored.password_hash))) {
     return { error: fail(400, "New password must be different from the current password") };
+  }
+  if (user.role === "employee" && stalwartConfigured()) {
+    try {
+      await setAccountPassword(user.email, next);
+    } catch (error) {
+      console.error("[stalwart]", error);
+      const detail = error instanceof StalwartError ? error.message : "The mail server could not update the password";
+      return { error: fail(502, `${detail}. Your password was not changed; try again in a moment.`) };
+    }
   }
   const now = new Date();
   const version = Number(stored.token_version || 0) + 1;

@@ -3,6 +3,7 @@ import { promisify } from "util";
 import type { RowDataPacket } from "mysql2";
 import { getPool, mysqlConfigured } from "@/lib/db";
 import { addColumnIfMissing } from "@/lib/schema-helpers";
+import { setAccountPassword, stalwartConfigured, StalwartError } from "@/lib/stalwart";
 
 const scryptAsync = promisify(scrypt);
 const TOKEN_HOURS = 12;
@@ -219,11 +220,20 @@ export async function resetPassword(body: Record<string, unknown>) {
     if (!reset || new Date(reset.expires_at).getTime() < Date.now()) {
       return { status: 400, body: { success: false, message: "Reset token is invalid or expired" } };
     }
-    const [users] = await pool.query<UserRow[]>("SELECT id, password_hash FROM users WHERE id = ? LIMIT 1", [reset.user_id]);
+    const [users] = await pool.query<UserRow[]>("SELECT id, email, role, password_hash FROM users WHERE id = ? LIMIT 1", [reset.user_id]);
     const user = users[0];
     if (!user) return { status: 400, body: { success: false, message: "Reset token is invalid or expired" } };
     if (await checkPassword(password, user.password_hash)) {
       return { status: 400, body: { success: false, message: "New password must be different from the current password" } };
+    }
+    if (user.role === "employee" && stalwartConfigured()) {
+      try {
+        await setAccountPassword(user.email, password);
+      } catch (error) {
+        console.error("[stalwart]", error);
+        const detail = error instanceof StalwartError ? error.message : "The mail server could not update the password";
+        return { status: 502, body: { success: false, message: `${detail}. Your password was not changed; try again in a moment.` } };
+      }
     }
     const now = new Date();
     // A password reset also ends every existing session for this user.

@@ -7,6 +7,7 @@ import { fail, iso, newId, readJson, text } from "@/lib/http";
 import { createMailbox } from "@/lib/mailboxes";
 import { preparePanelTables } from "@/lib/schema-v2";
 import { requireCompanyAdmin } from "@/lib/session";
+import { addAccountAlias, removeAccountAlias, stalwartConfigured, StalwartError } from "@/lib/stalwart";
 
 type Row = RowDataPacket & Record<string, unknown>;
 
@@ -169,6 +170,15 @@ export async function createAlias(request: Request) {
   );
   const cap = Math.max(num(context.company.mailbox_limit) * 10, 10);
   if (num(count[0]?.n) >= cap) return fail(409, `Alias limit reached. This plan allows ${cap}.`);
+  if (stalwartConfigured()) {
+    try {
+      await addAccountAlias(target.email, alias.email);
+    } catch (error) {
+      console.error("[stalwart]", error);
+      const detail = error instanceof StalwartError ? error.message : "The mail server could not add the alias";
+      return fail(502, `${detail}. Nothing was changed; try again in a moment.`);
+    }
+  }
   const now = new Date();
   const id = newId("als");
   await pool.query(
@@ -195,6 +205,15 @@ export async function deleteAlias(request: Request, aliasId: string) {
   const [rows] = await pool.query<Row[]>(`${ALIAS_SELECT} WHERE a.id = ? AND m.company_id = ? LIMIT 1`, [aliasId.slice(0, 40), context.company.id]);
   const alias = rows[0];
   if (!alias) return fail(404, "Alias was not found for this company");
+  if (stalwartConfigured()) {
+    try {
+      await removeAccountAlias(String(alias.mailbox_email), String(alias.alias_email));
+    } catch (error) {
+      console.error("[stalwart]", error);
+      const detail = error instanceof StalwartError ? error.message : "The mail server could not remove the alias";
+      return fail(502, `${detail}. Nothing was changed; try again in a moment.`);
+    }
+  }
   await pool.query("DELETE FROM mailbox_aliases WHERE id = ?", [alias.id]);
   await audit(request, {
     userId: context.user.id,

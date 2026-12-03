@@ -1,5 +1,10 @@
+/**
+ * A plan as the public website and checkout see it.
+ * Plans live in the database `plans` table (managed by the Super Admin). The list below is the
+ * built-in starting set: it seeds an empty table and is the fallback if the database cannot be read.
+ */
 export type Plan = {
-  id: "desk" | "studio" | "house" | "hall";
+  id: string;
   name: string;
   suits: string;
   priceMonthlyInr: number;
@@ -19,12 +24,22 @@ export function getPlan(id: string) {
   return plans.find((plan) => plan.id === id);
 }
 
+/** Monthly price in paise (rounded, so prices with paise such as ₹49.50 stay exact). */
+export function monthlyPricePaise(plan: Plan) {
+  return Math.round(plan.priceMonthlyInr * 100);
+}
+
 export function monthlyGstPaise(plan: Plan) {
-  return plan.priceMonthlyInr * GST_PERCENT;
+  return Math.round((monthlyPricePaise(plan) * GST_PERCENT) / 100);
 }
 
 export function monthlyTotalPaise(plan: Plan) {
-  return plan.priceMonthlyInr * 100 + monthlyGstPaise(plan);
+  return monthlyPricePaise(plan) + monthlyGstPaise(plan);
+}
+
+/** True when the plan has a real "was" price and discount worth showing. */
+export function hasDiscount(plan: Plan) {
+  return plan.offPercent > 0 && plan.wasMonthlyInr > plan.priceMonthlyInr;
 }
 
 export const plans: Plan[] = [

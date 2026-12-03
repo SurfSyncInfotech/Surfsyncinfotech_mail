@@ -1,6 +1,7 @@
 import Link from "next/link";
-import { formatInr, formatInrPaise } from "@/lib/format";
-import { GST_PERCENT, monthlyGstPaise, monthlyTotalPaise, plans } from "@/lib/plans";
+import { formatInr, formatInrPaise, formatPrice } from "@/lib/format";
+import { GST_PERCENT, hasDiscount, monthlyGstPaise, monthlyTotalPaise } from "@/lib/plans";
+import { getPublicPlans } from "@/lib/public-plans";
 
 function Check() {
   return (
@@ -10,11 +11,24 @@ function Check() {
   );
 }
 
-export function PlanCards() {
+export async function PlanCards() {
+  const plans = await getPublicPlans();
+  if (plans.length === 0) {
+    return (
+      <p className="rounded-2xl border border-line bg-paper px-6 py-8 text-[15px] text-body">
+        Plans are being updated. Please check back shortly, or{" "}
+        <Link href="/support" className="font-semibold text-blue hover:underline">
+          contact us
+        </Link>
+        .
+      </p>
+    );
+  }
   return (
     <ul className="grid items-stretch gap-4 pt-4 md:grid-cols-2 xl:grid-cols-4">
       {plans.map((plan) => {
         const featured = plan.featured === true;
+        const discount = hasDiscount(plan);
         return (
           <li
             key={plan.id}
@@ -29,13 +43,15 @@ export function PlanCards() {
             ) : null}
             <div className="flex items-start justify-between gap-3">
               <h3 className="text-[1.25rem] font-bold tracking-[-0.03em] text-ink">{plan.name}</h3>
-              <span className="shrink-0 text-[13px] font-semibold text-[#f97316]">{plan.offPercent}% off</span>
+              {discount ? <span className="shrink-0 text-[13px] font-semibold text-[#f97316]">{plan.offPercent}% off</span> : null}
             </div>
             <p className="mt-1 min-h-[2.5em] text-[13px] leading-snug text-body">{plan.suits}</p>
-            <p className="mt-4 text-[15px] text-faint line-through tabular-nums">{formatInr(plan.wasMonthlyInr)}</p>
+            <p className={`mt-4 text-[15px] text-faint tabular-nums ${discount ? "line-through" : "invisible"}`} aria-hidden={!discount}>
+              {discount ? formatInr(plan.wasMonthlyInr) : "–"}
+            </p>
             <p className="mt-1 flex items-end gap-1">
               <span className="text-[2.6rem] font-bold leading-none tracking-[-0.045em] text-ink tabular-nums">
-                {formatInr(plan.priceMonthlyInr)}
+                {formatPrice(plan.priceMonthlyInr)}
               </span>
               <span className="mb-1 text-[14px] text-faint">/mo</span>
             </p>

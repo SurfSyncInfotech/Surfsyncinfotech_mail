@@ -2,8 +2,13 @@ import type { RowDataPacket } from "mysql2";
 import { audit } from "@/lib/audit";
 import { getPool } from "@/lib/db";
 import { fail, iso, newId, paging, parseJsonColumn, readJson, text, validEmail, validPhone, type JsonBody } from "@/lib/http";
-import { messageLabels, prepareMail } from "@/lib/mail";
+import { mailServerError, messageLabels, prepareMail } from "@/lib/mail";
+import { stalwartConfigured } from "@/lib/stalwart";
+import { syncMailRules, type Vacation } from "@/lib/mail-rules";
+import { StalwartError } from "@/lib/stalwart";
+import { findMessages, isCustomFolder, mailboxUsage, mailFolderCounts, updateMessages, type FolderRef, type MailAction as ServerMailAction } from "@/lib/stalwart-mail";
 import { preparePanelTables } from "@/lib/schema-v2";
+import { attendeesOf, notifyAttendees, parseAttendees, type InviteEvent } from "@/lib/calendar-invites";
 import { companyForUser, requireSession } from "@/lib/session";
 
 type Row = RowDataPacket & Record<string, unknown>;
@@ -13,7 +18,7 @@ type Folder = (typeof FOLDERS)[number];
 const FOLDER_NAMES: Record<Folder, string> = { inbox: "Inbox", sent: "Sent", drafts: "Drafts", trash: "Trash", spam: "Spam" };
 
 /** The signed-in employee, their active company, and their mailbox. */
-async function employeeContext(request: Request) {
+export async function employeeContext(request: Request) {
   const session = await requireSession(request, ["employee"]);
   if ("error" in session) return session;
   const company = await companyForUser(session.user);
@@ -37,9 +42,47 @@ export async function folders(request: Request) {
   const context = await employeeContext(request);
   if ("error" in context) return context.error;
   const pool = getPool();
+  if (stalwartConfigured()) {
+    try {
+      const counts = await mailFolderCounts(context.mailbox.email);
+      const [labelRows] = await pool.query<Row[]>(
+        "SELECT label, COUNT(*) AS total FROM mail_labels WHERE mailbox = ? GROUP BY label ORDER BY label ASC",
+        [context.mailbox.email],
+      );
+      // Keep the storage shown on the dashboards in step with the real mailbox (best effort).
+      await mailboxUsage(context.mailbox.email)
+        .then((usage) =>
+          pool.query("UPDATE mailboxes SET used_bytes = ?, used_gb = ? WHERE id = ?", [
+            usage.usedBytes,
+            Math.round((usage.usedBytes / 1024 ** 3) * 10) / 10,
+            context.mailbox.id,
+          ]),
+        )
+        .catch(() => undefined);
+      return Response.json({
+        success: true,
+        mailbox: context.mailbox.email,
+        folders: FOLDERS.map((id) => ({
+          id,
+          name: FOLDER_NAMES[id],
+          total: counts.folders[id].total,
+          unread: id === "sent" || id === "drafts" ? 0 : counts.folders[id].unread,
+        })),
+        views: [
+          { id: "starred", name: "Starred", total: counts.starred },
+          { id: "important", name: "Important", total: counts.important },
+        ],
+        labels: labelRows.map((row) => ({ name: String(row.label), total: Number(row.total) })),
+        custom: counts.custom,
+      });
+    } catch (error) {
+      const failure = mailServerError(error);
+      return Response.json(failure.body, { status: failure.status });
+    }
+  }
   const [counts] = await pool.query<Row[]>(
     `SELECT folder, COUNT(*) AS total, SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END) AS unread
-     FROM messages WHERE mailbox = ? GROUP BY folder`,
+     FROM messages WHERE mailbox = ? AND folder_id IS NULL GROUP BY folder`,
     [context.mailbox.email],
   );
   const [special] = await pool.query<Row[]>(
@@ -68,7 +111,19 @@ export async function folders(request: Request) {
       { id: "important", name: "Important", total: Number(special[0]?.important ?? 0) },
     ],
     labels: [...labelCounts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, total]) => ({ name, total })),
+    custom: await databaseCustomFolders(context.mailbox.email),
   });
+}
+
+/** Custom folders of mail kept in the database, with their counts. */
+export async function databaseCustomFolders(mailbox: string) {
+  const [rows] = await getPool().query<Row[]>(
+    `SELECT f.id, f.name, COUNT(m.id) AS total, SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END) AS unread
+     FROM webmail_folders f LEFT JOIN messages m ON m.folder_id = f.id AND m.mailbox = f.mailbox
+     WHERE f.mailbox = ? GROUP BY f.id, f.name ORDER BY f.name ASC`,
+    [mailbox],
+  );
+  return rows.map((row) => ({ id: String(row.id), name: String(row.name), total: Number(row.total ?? 0), unread: Number(row.unread ?? 0) }));
 }
 
 /* --------------------------------------------------------- POST /mail/update */
@@ -101,6 +156,7 @@ export async function updateMail(request: Request) {
 
   const pool = getPool();
   const owner = context.mailbox.email;
+  if (stalwartConfigured()) return updateServerMail(owner, ids, action, body, context.user.id);
   const [found] = await pool.query<Row[]>(
     "SELECT id, folder, from_email, subject, body, labels FROM messages WHERE mailbox = ? AND id IN (?)",
     [owner, ids],
@@ -121,24 +177,32 @@ export async function updateMail(request: Request) {
   let deleted = 0;
   if (flag) {
     await pool.query(`UPDATE messages SET ${flag[0]} = ?, updated_at = ? WHERE mailbox = ? AND id IN (?)`, [flag[1], now, owner, foundIds]);
+  } else if (action === "move" && /^fld_[a-f0-9]{16}$/.test(text(body.folder, 64))) {
+    const folderId = text(body.folder, 64);
+    const [owned] = await pool.query<Row[]>("SELECT id FROM webmail_folders WHERE id = ? AND mailbox = ? LIMIT 1", [folderId, owner]);
+    if (!owned.length) return fail(404, "Folder was not found");
+    const movable = found.filter((row) => row.folder !== "trash").map((row) => String(row.id));
+    if (movable.length) {
+      await pool.query("UPDATE messages SET folder = 'inbox', folder_id = ?, updated_at = ? WHERE mailbox = ? AND id IN (?)", [folderId, now, owner, movable]);
+    }
   } else if (action === "move") {
     const folder = text(body.folder, 20).toLowerCase() as Folder;
-    if (!FOLDERS.includes(folder)) return fail(400, "folder must be inbox, sent, drafts, trash, or spam");
+    if (!FOLDERS.includes(folder)) return fail(400, "folder must be inbox, sent, drafts, trash, spam, or a custom folder id");
     // Sent and Drafts only take back the user's own messages, so received mail cannot be filed as sent.
     const allowed = found.filter((row) => (folder === "sent" || folder === "drafts" ? row.from_email === owner : true)).map((row) => String(row.id));
     if (!allowed.length) return fail(400, `Only your own messages can be moved to ${FOLDER_NAMES[folder]}`);
-    await pool.query("UPDATE messages SET folder = ?, updated_at = ? WHERE mailbox = ? AND id IN (?)", [folder, now, owner, allowed]);
+    await pool.query("UPDATE messages SET folder = ?, folder_id = NULL, updated_at = ? WHERE mailbox = ? AND id IN (?)", [folder, now, owner, allowed]);
   } else if (action === "restore") {
     const inTrash = found.filter((row) => row.folder === "trash");
     for (const row of inTrash) {
       const folder = row.from_email === owner ? "sent" : "inbox";
-      await pool.query("UPDATE messages SET folder = ?, updated_at = ? WHERE id = ? AND mailbox = ?", [folder, now, row.id, owner]);
+      await pool.query("UPDATE messages SET folder = ?, folder_id = NULL, updated_at = ? WHERE id = ? AND mailbox = ?", [folder, now, row.id, owner]);
     }
   } else if (action === "delete") {
     const toTrash = found.filter((row) => row.folder !== "trash").map((row) => String(row.id));
     const permanent = found.filter((row) => row.folder === "trash");
     if (toTrash.length) {
-      await pool.query("UPDATE messages SET folder = 'trash', updated_at = ? WHERE mailbox = ? AND id IN (?)", [now, owner, toTrash]);
+      await pool.query("UPDATE messages SET folder = 'trash', folder_id = NULL, updated_at = ? WHERE mailbox = ? AND id IN (?)", [now, owner, toTrash]);
     }
     if (permanent.length) {
       // Same size rule as sending: subject + newline + body, counted against the mailbox that holds the copy.
@@ -168,6 +232,7 @@ export async function updateMail(request: Request) {
   } else {
     const label = cleanLabel(body.label);
     if (!label) return fail(400, "label must be 1 to 40 letters, numbers, spaces, dots, dashes, or underscores");
+    if (action === "label") await rememberLabel(context.user.id, label);
     for (const row of found) {
       const current = messageLabels(row.labels as string | string[] | null);
       const next = action === "label" ? [...new Set([...current, label])] : current.filter((item) => item !== label);
@@ -191,11 +256,78 @@ export async function updateMail(request: Request) {
   });
 }
 
+/** POST /mail/update for real mail on the mail server. Same rules and response as the database version. */
+async function updateServerMail(owner: string, ids: string[], action: MailAction, body: JsonBody, userId: string) {
+  const pool = getPool();
+  try {
+    const found = await findMessages(owner, ids);
+    if (!found.length) return fail(404, "No matching messages were found in this mailbox");
+    const foundIds = found.map((item) => item.id);
+    const respond = (updated: number, deleted: number) =>
+      Response.json({
+        success: true,
+        message: "Messages updated",
+        action,
+        updated,
+        deletedPermanently: deleted,
+        notFound: ids.filter((id) => !foundIds.includes(id)),
+      });
+
+    if (action === "label" || action === "unlabel") {
+      const label = cleanLabel(body.label);
+      if (!label) return fail(400, "label must be 1 to 40 letters, numbers, spaces, dots, dashes, or underscores");
+      if (action === "unlabel") {
+        await pool.query("DELETE FROM mail_labels WHERE mailbox = ? AND label = ? AND message_id IN (?)", [owner, label, foundIds]);
+        return respond(foundIds.length, 0);
+      }
+      const [counts] = await pool.query<Row[]>(
+        "SELECT message_id, COUNT(*) AS n FROM mail_labels WHERE mailbox = ? AND message_id IN (?) AND label <> ? GROUP BY message_id",
+        [owner, foundIds, label],
+      );
+      if (counts.some((row) => Number(row.n) >= 20)) return fail(400, "A message can have at most 20 labels");
+      const now = new Date();
+      await rememberLabel(userId, label);
+      for (const id of foundIds) {
+        await pool.query("INSERT IGNORE INTO mail_labels (mailbox, message_id, label, created_at) VALUES (?, ?, ?, ?)", [owner, id, label, now]);
+      }
+      return respond(foundIds.length, 0);
+    }
+
+    let folder: FolderRef | undefined;
+    if (action === "move") {
+      const requested = text(body.folder, 64);
+      folder = (FOLDERS.includes(requested.toLowerCase() as Folder) ? requested.toLowerCase() : requested) as FolderRef;
+      if (!FOLDERS.includes(folder as Folder) && !isCustomFolder(folder)) return fail(400, "folder must be inbox, sent, drafts, trash, spam, or a custom folder id");
+    }
+    const result = await updateMessages(owner, found, action as ServerMailAction, folder);
+    if ("missingFolder" in result && result.missingFolder) return fail(404, "Folder was not found");
+    if ("refused" in result && result.refused && folder) return fail(400, `Only your own messages can be moved to ${FOLDER_NAMES[folder as Folder] ?? "that folder"}`);
+    if (result.deleted) {
+      const gone = found.filter((item) => item.folder === "trash").map((item) => item.id);
+      await pool.query("DELETE FROM mail_labels WHERE mailbox = ? AND message_id IN (?)", [owner, gone]);
+    }
+    return respond(result.updated, result.deleted);
+  } catch (error) {
+    const failure = mailServerError(error);
+    return Response.json(failure.body, { status: failure.status });
+  }
+}
+
+/** Adds a label to the employee's label list if it is not there yet. */
+export async function rememberLabel(userId: string, name: string) {
+  const now = new Date();
+  await getPool().query(
+    "INSERT IGNORE INTO webmail_labels (id, user_id, name, color, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?)",
+    [newId("lbl"), userId, name, now, now],
+  );
+}
+
 /* --------------------------------------------------------------- contacts */
 
 function presentContact(row: Row) {
   return {
     contactId: row.id,
+    id: row.id,
     name: row.name,
     email: row.email ?? null,
     phone: row.phone ?? null,
@@ -313,6 +445,7 @@ export async function deleteContact(request: Request, id: string) {
 function presentEvent(row: Row) {
   return {
     eventId: row.id,
+    id: row.id,
     title: row.title,
     description: row.description ?? null,
     location: row.location ?? null,
@@ -320,23 +453,70 @@ function presentEvent(row: Row) {
     endAt: iso(row.end_at as Date),
     allDay: Boolean(row.all_day),
     color: row.color ?? null,
+    attendees: attendeesOf(row.attendees),
     createdAt: iso(row.created_at as Date),
     updatedAt: iso(row.updated_at as Date),
   };
 }
 
-function parseDate(value: unknown) {
+const DEFAULT_ZONE = "Asia/Kolkata";
+
+/** A usable IANA timezone name, or the default (India). */
+function validZone(zone: unknown) {
+  if (typeof zone !== "string" || !zone) return DEFAULT_ZONE;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return DEFAULT_ZONE;
+  }
+}
+
+/** The employee's timezone from their settings (default India). */
+async function userZone(userId: string) {
+  try {
+    const [rows] = await getPool().query<Row[]>("SELECT preferences FROM user_settings WHERE user_id = ? LIMIT 1", [userId]);
+    const stored = parseJsonColumn<Record<string, unknown>>(rows[0]?.preferences, {});
+    return validZone(stored?.timezone);
+  } catch {
+    return DEFAULT_ZONE;
+  }
+}
+
+/** Milliseconds the zone is ahead of UTC at the given moment. */
+function zoneOffset(zone: string, at: number) {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).formatToParts(new Date(at));
+  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second")) - Math.floor(at / 1000) * 1000;
+}
+
+/**
+ * Dates with an offset or "Z" are taken exactly as sent. A date or time WITHOUT a timezone (for example
+ * "2026-12-10T22:00" or "2026-12-10") is the user's own wall-clock time in their timezone, not the server's (UTC).
+ */
+function parseDate(value: unknown, zone = DEFAULT_ZONE) {
   if (typeof value !== "string" || !value.trim()) return null;
-  const date = new Date(value);
+  const input = value.trim();
+  const wall = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(input);
+  if (wall) {
+    const [year, month, day, hour, minute, second] = [wall[1], wall[2], wall[3], wall[4] ?? "0", wall[5] ?? "0", wall[6] ?? "0"].map(Number);
+    const millis = wall[7] ? Number(wall[7].padEnd(3, "0")) : 0;
+    const local = Date.UTC(year, month - 1, day, hour, minute, second, millis);
+    const check = new Date(local);
+    if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day || hour > 23 || minute > 59 || second > 59) return null;
+    const first = local - zoneOffset(zone, local);
+    return new Date(local - zoneOffset(zone, first));
+  }
+  const date = new Date(input);
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function eventFields(body: JsonBody, existing?: Row) {
+function eventFields(body: JsonBody, existing: Row | undefined, zone: string) {
   const title = body.title === undefined ? String(existing?.title ?? "") : text(body.title, 200);
   if (!title) return { error: "title is required" };
-  const startAt = body.startAt === undefined && existing ? (existing.start_at as Date) : parseDate(body.startAt);
-  const endAt = body.endAt === undefined && existing ? (existing.end_at as Date) : parseDate(body.endAt);
-  if (!startAt || !endAt) return { error: "startAt and endAt must be ISO dates, for example 2026-12-01T10:00:00+05:30" };
+  const startAt = body.startAt === undefined && existing ? (existing.start_at as Date) : parseDate(body.startAt, zone);
+  const endAt = body.endAt === undefined && existing ? (existing.end_at as Date) : parseDate(body.endAt, zone);
+  if (!startAt || !endAt) return { error: "startAt and endAt must be ISO dates, for example 2026-12-01T10:00:00+05:30 (without an offset, your own timezone is used)" };
   if (endAt.getTime() < startAt.getTime()) return { error: "endAt must be after startAt" };
   if (endAt.getTime() - startAt.getTime() > 366 * 24 * 60 * 60 * 1000) return { error: "An event can last at most one year" };
   const color = body.color === undefined ? ((existing?.color as string | null | undefined) ?? "") : text(body.color, 20);
@@ -357,8 +537,9 @@ export async function listEvents(request: Request) {
   const context = await employeeContext(request);
   if ("error" in context) return context.error;
   const params = new URL(request.url).searchParams;
-  const from = params.get("from") ? parseDate(params.get("from")) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-  const to = params.get("to") ? parseDate(params.get("to")) : null;
+  const zone = await userZone(context.user.id);
+  const from = params.get("from") ? parseDate(params.get("from"), zone) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  const to = params.get("to") ? parseDate(params.get("to"), zone) : null;
   if (!from || (params.get("to") && !to)) return fail(400, "from and to must be ISO dates");
   const where = ["user_id = ?", "end_at >= ?"];
   const values: unknown[] = [context.user.id, from];
@@ -375,20 +556,49 @@ export async function createEvent(request: Request) {
   if ("error" in context) return context.error;
   const parsed = await readJson(request, 20_000);
   if ("error" in parsed) return parsed.error;
-  const fields = eventFields(parsed.body);
+  const fields = eventFields(parsed.body, undefined, await userZone(context.user.id));
   if ("error" in fields) return fail(400, String(fields.error));
+  const attendees = parseAttendees(parsed.body.attendees, context.mailbox.email);
+  if (!attendees) return fail(400, "attendees must be a list of up to 50 valid email addresses");
   const pool = getPool();
+  // The same event (same title, start, end and all-day flag) is never created twice for one person. This stops a
+  // panel that saves again on every refresh from filling the calendar, and from sending the invitations again.
+  const [same] = await pool.query<Row[]>(
+    "SELECT * FROM calendar_events WHERE user_id = ? AND title = ? AND start_at = ? AND end_at = ? AND all_day = ? ORDER BY created_at ASC LIMIT 1",
+    [context.user.id, fields.title, fields.startAt, fields.endAt, fields.allDay],
+  );
+  if (same[0]) {
+    return Response.json({ success: true, message: "This event already exists", duplicate: true, event: presentEvent(same[0]), invitations: { status: "none", invited: [], cancelled: [] } });
+  }
   const [count] = await pool.query<Row[]>("SELECT COUNT(*) AS n FROM calendar_events WHERE user_id = ?", [context.user.id]);
   if (Number(count[0]?.n ?? 0) >= 10000) return fail(409, "Calendar limit reached (10000 events)");
   const now = new Date();
   const id = newId("evt");
   await pool.query(
-    `INSERT INTO calendar_events (id, user_id, company_id, title, description, location, start_at, end_at, all_day, color, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, context.user.id, context.company.id, fields.title, fields.description, fields.location, fields.startAt, fields.endAt, fields.allDay, fields.color, now, now],
+    `INSERT INTO calendar_events (id, user_id, company_id, title, description, location, start_at, end_at, all_day, color, attendees, sequence, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    [id, context.user.id, context.company.id, fields.title, fields.description, fields.location, fields.startAt, fields.endAt, fields.allDay, fields.color, attendees.length ? JSON.stringify(attendees) : null, now, now],
   );
   const [rows] = await pool.query<Row[]>("SELECT * FROM calendar_events WHERE id = ? LIMIT 1", [id]);
-  return Response.json({ success: true, message: "Event created", event: presentEvent(rows[0]) }, { status: 201 });
+  const invitations = await notifyAttendees(organizerOf(context), inviteEvent(rows[0]), { invite: attendees, inviteKind: "new", cancel: [], everyone: attendees });
+  return Response.json({ success: true, message: "Event created", event: presentEvent(rows[0]), invitations }, { status: 201 });
+}
+
+function organizerOf(context: { user: { name: string }; mailbox: { email: string } }) {
+  return { email: context.mailbox.email, name: context.user.name || "" };
+}
+
+function inviteEvent(row: Row): InviteEvent {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    description: (row.description as string | null) ?? null,
+    location: (row.location as string | null) ?? null,
+    startAt: row.start_at as Date,
+    endAt: row.end_at as Date,
+    allDay: Boolean(row.all_day),
+    sequence: Number(row.sequence ?? 0),
+  };
 }
 
 async function ownEvent(userId: string, id: string) {
@@ -403,15 +613,39 @@ export async function updateEvent(request: Request, id: string) {
   if ("error" in parsed) return parsed.error;
   const existing = await ownEvent(context.user.id, id);
   if (!existing) return fail(404, "Event not found");
-  const fields = eventFields(parsed.body, existing);
+  const fields = eventFields(parsed.body, existing, await userZone(context.user.id));
   if ("error" in fields) return fail(400, String(fields.error));
+  const before = attendeesOf(existing.attendees);
+  const attendees = parsed.body.attendees === undefined ? before : parseAttendees(parsed.body.attendees, context.mailbox.email);
+  if (!attendees) return fail(400, "attendees must be a list of up to 50 valid email addresses");
+  if (parsed.body.resendInvitations !== undefined && typeof parsed.body.resendInvitations !== "boolean") return fail(400, "resendInvitations must be true or false");
+  const time = (value: unknown) => new Date(value as Date).getTime();
+  const detailsChanged =
+    fields.title !== existing.title ||
+    (fields.description ?? null) !== (existing.description ?? null) ||
+    (fields.location ?? null) !== (existing.location ?? null) ||
+    time(fields.startAt) !== time(existing.start_at) ||
+    time(fields.endAt) !== time(existing.end_at) ||
+    Boolean(fields.allDay) !== Boolean(existing.all_day);
+  const added = attendees.filter((email) => !before.includes(email));
+  const removed = before.filter((email) => !attendees.includes(email));
+  const resend = parsed.body.resendInvitations === true;
+  // Everyone gets the update when the details change (or on request); otherwise only newly added people are invited.
+  const invite = detailsChanged || resend ? attendees : added;
+  const sequence = Number(existing.sequence ?? 0) + (detailsChanged || removed.length ? 1 : 0);
   await getPool().query(
-    `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?, all_day = ?, color = ?, updated_at = ?
+    `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?, all_day = ?, color = ?, attendees = ?, sequence = ?, updated_at = ?
      WHERE id = ? AND user_id = ?`,
-    [fields.title, fields.description, fields.location, fields.startAt, fields.endAt, fields.allDay, fields.color, new Date(), existing.id, context.user.id],
+    [fields.title, fields.description, fields.location, fields.startAt, fields.endAt, fields.allDay, fields.color, attendees.length ? JSON.stringify(attendees) : null, sequence, new Date(), existing.id, context.user.id],
   );
-  const updated = await ownEvent(context.user.id, String(existing.id));
-  return Response.json({ success: true, message: "Event updated", event: presentEvent(updated as Row) });
+  const updated = (await ownEvent(context.user.id, String(existing.id))) as Row;
+  const invitations = await notifyAttendees(organizerOf(context), inviteEvent(updated), {
+    invite,
+    inviteKind: detailsChanged || resend ? "updated" : "new",
+    cancel: removed,
+    everyone: attendees,
+  });
+  return Response.json({ success: true, message: "Event updated", event: presentEvent(updated), invitations });
 }
 
 export async function deleteEvent(request: Request, id: string) {
@@ -420,7 +654,13 @@ export async function deleteEvent(request: Request, id: string) {
   const existing = await ownEvent(context.user.id, id);
   if (!existing) return fail(404, "Event not found");
   await getPool().query("DELETE FROM calendar_events WHERE id = ? AND user_id = ?", [existing.id, context.user.id]);
-  return Response.json({ success: true, message: "Event deleted", eventId: existing.id });
+  const attendees = attendeesOf(existing.attendees);
+  const invitations = await notifyAttendees(
+    organizerOf(context),
+    { ...inviteEvent(existing), sequence: Number(existing.sequence ?? 0) + 1 },
+    { invite: [], inviteKind: "updated", cancel: attendees, everyone: attendees },
+  );
+  return Response.json({ success: true, message: "Event deleted", eventId: existing.id, invitations });
 }
 
 /* --------------------------------------------------------------- settings */
@@ -459,7 +699,58 @@ async function loadSettings(userId: string) {
   for (const [key, rule] of Object.entries(PREFERENCES)) {
     preferences[key] = stored && checkPreference(rule, stored[key]) ? stored[key] : rule.fallback;
   }
-  return { signature: (row?.signature as string | null | undefined) ?? "", preferences, updatedAt: iso(row?.updated_at as Date | undefined) };
+  return {
+    signature: (row?.signature as string | null | undefined) ?? "",
+    preferences,
+    vacation: normalizeVacation(stored?.vacation),
+    updatedAt: iso(row?.updated_at as Date | undefined),
+  };
+}
+
+const NO_VACATION: Vacation = { enabled: false, subject: "", message: "", fromDate: null, toDate: null };
+
+function normalizeVacation(value: unknown): Vacation {
+  if (!value || typeof value !== "object") return { ...NO_VACATION };
+  const item = value as Record<string, unknown>;
+  return {
+    enabled: item.enabled === true,
+    subject: typeof item.subject === "string" ? item.subject : "",
+    message: typeof item.message === "string" ? item.message : "",
+    fromDate: typeof item.fromDate === "string" ? item.fromDate : null,
+    toDate: typeof item.toDate === "string" ? item.toDate : null,
+  };
+}
+
+/** body.vacation: { "enabled": true, "subject": "Out of office", "message": "...", "fromDate"?: "2026-12-20", "toDate"?: "2026-12-31" } */
+function parseVacation(value: unknown, current: Vacation): Vacation | string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "vacation must be an object";
+  const item = value as Record<string, unknown>;
+  const next = { ...current };
+  if (item.enabled !== undefined) {
+    if (typeof item.enabled !== "boolean") return "vacation.enabled must be true or false";
+    next.enabled = item.enabled;
+  }
+  if (item.subject !== undefined) {
+    if (typeof item.subject !== "string" || item.subject.length > 200) return "vacation.subject must be text up to 200 characters";
+    next.subject = item.subject.trim();
+  }
+  if (item.message !== undefined) {
+    if (typeof item.message !== "string" || item.message.length > 5000) return "vacation.message must be text up to 5000 characters";
+    next.message = item.message;
+  }
+  for (const key of ["fromDate", "toDate"] as const) {
+    if (item[key] === undefined) continue;
+    if (item[key] === null || item[key] === "") {
+      next[key] = null;
+      continue;
+    }
+    const day = String(item[key]);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || Number.isNaN(new Date(`${day}T00:00:00Z`).getTime())) return `vacation.${key} must be a date like 2026-12-31`;
+    next[key] = day;
+  }
+  if (next.fromDate && next.toDate && next.fromDate > next.toDate) return "vacation.toDate must be on or after fromDate";
+  if (next.enabled && !next.message.trim()) return "vacation.message is required when the auto-reply is on";
+  return next;
 }
 
 export async function getSettings(request: Request) {
@@ -476,8 +767,8 @@ export async function putSettings(request: Request) {
   const parsed = await readJson(request, 50_000);
   if ("error" in parsed) return parsed.error;
   const body = parsed.body;
-  if (body.displayName === undefined && body.signature === undefined && body.preferences === undefined) {
-    return fail(400, "Send displayName, signature, or preferences");
+  if (body.displayName === undefined && body.signature === undefined && body.preferences === undefined && body.vacation === undefined) {
+    return fail(400, "Send displayName, signature, preferences, or vacation");
   }
   const current = await loadSettings(context.user.id);
   let signature = current.signature;
@@ -495,6 +786,20 @@ export async function putSettings(request: Request) {
       preferences[key] = typeof value === "string" ? value.trim() : value;
     }
   }
+  let vacation = current.vacation;
+  if (body.vacation !== undefined) {
+    const parsedVacation = parseVacation(body.vacation, current.vacation);
+    if (typeof parsedVacation === "string") return fail(400, parsedVacation);
+    vacation = parsedVacation;
+    // The auto-reply runs on the mail server; apply it there first. If it refuses, nothing is saved.
+    try {
+      await syncMailRules(context.mailbox.email, { vacation });
+    } catch (error) {
+      console.error("[stalwart]", error);
+      const detail = error instanceof StalwartError ? error.message : "The mail server could not set the auto-reply";
+      return fail(502, `${detail}. Nothing was changed; try again in a moment.`);
+    }
+  }
   const pool = getPool();
   const now = new Date();
   if (body.displayName !== undefined) {
@@ -505,7 +810,7 @@ export async function putSettings(request: Request) {
   await pool.query(
     `INSERT INTO user_settings (user_id, signature, preferences, updated_at) VALUES (?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE signature = VALUES(signature), preferences = VALUES(preferences), updated_at = VALUES(updated_at)`,
-    [context.user.id, signature, JSON.stringify(preferences), now],
+    [context.user.id, signature, JSON.stringify({ ...preferences, vacation }), now],
   );
   await audit(request, {
     userId: context.user.id,

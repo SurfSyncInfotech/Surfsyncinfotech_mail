@@ -4,6 +4,8 @@ import { hashPassword, prepareAuth } from "@/lib/auth";
 import { prepareCompanies } from "@/lib/companies";
 import { getPool } from "@/lib/db";
 import { sessionActive } from "@/lib/session";
+import { createAccount, deleteAccount, findAccount, setAccountPassword, stalwartConfigured, StalwartError } from "@/lib/stalwart";
+import { forgetMailbox } from "@/lib/stalwart-mail";
 import { readAuthToken } from "@/lib/token";
 
 type CompanyRow = RowDataPacket & {
@@ -28,6 +30,18 @@ function parseEmail(value: unknown) {
   if (!/^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/.test(localPart) && localPart.length !== 1) return null;
   if (!/^(?!-)(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}$/.test(domain)) return null;
   return { email, localPart, domain };
+}
+
+/** Mail server problem shown to the admin; nothing was changed in our database. */
+function mailServerFailure(error: unknown) {
+  console.error("[stalwart]", error);
+  const detail = error instanceof StalwartError ? error.message : "The mail server could not complete the change";
+  return { status: 502, body: { success: false, message: `${detail}. Nothing was changed; try again in a moment.` } };
+}
+
+function quotaBytes(storageGb: number | null | undefined) {
+  const gb = Number(storageGb);
+  return Number.isFinite(gb) && gb > 0 ? Math.floor(gb) * 1024 ** 3 : null;
 }
 
 function temporaryPassword() {
@@ -146,6 +160,19 @@ export async function createMailbox(request: Request) {
   const password = temporaryPassword();
   const passwordHash = await hashPassword(password);
   const now = new Date();
+  // With the mail server connected, the real mailbox is created first, with the same password and the plan's storage.
+  const syncMailServer = stalwartConfigured();
+  if (syncMailServer) {
+    try {
+      if (await findAccount(email.email)) {
+        return { status: 409, body: { success: false, message: "This address already exists on the mail server" } };
+      }
+      await createAccount({ email: email.email, password, quotaBytes: quotaBytes(storageGb) });
+      forgetMailbox(email.email);
+    } catch (error) {
+      return mailServerFailure(error);
+    }
+  }
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -160,6 +187,7 @@ export async function createMailbox(request: Request) {
     await connection.commit();
   } catch (error) {
     await connection.rollback();
+    if (syncMailServer) await deleteAccount(email.email).catch((cleanup) => console.error("[stalwart] cleanup failed", cleanup));
     throw error;
   } finally {
     connection.release();
@@ -185,6 +213,14 @@ export async function deleteMailbox(request: Request) {
     input.email.email,
   ]);
   if (!rows[0]) return { status: 404, body: { success: false, message: "Mailbox was not found for this company" } };
+  if (stalwartConfigured()) {
+    try {
+      await deleteAccount(input.email.email);
+      forgetMailbox(input.email.email);
+    } catch (error) {
+      return mailServerFailure(error);
+    }
+  }
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
@@ -204,12 +240,19 @@ export async function resetMailboxPassword(request: Request) {
   const input = await parsedEmail(request);
   if ("error" in input && input.error) return { status: input.error.status, body: await input.error.json() };
   const pool = getPool();
-  const [rows] = await pool.query<MailboxRow[]>("SELECT email FROM mailboxes WHERE company_id = ? AND email = ? LIMIT 1", [
+  const [rows] = await pool.query<MailboxRow[]>("SELECT email, storage_gb FROM mailboxes WHERE company_id = ? AND email = ? LIMIT 1", [
     input.company.id,
     input.email.email,
   ]);
   if (!rows[0]) return { status: 404, body: { success: false, message: "Mailbox was not found for this company" } };
   const password = temporaryPassword();
+  if (stalwartConfigured()) {
+    try {
+      await setAccountPassword(input.email.email, password, { quotaBytes: quotaBytes(rows[0].storage_gb ?? input.company.storage_gb) });
+    } catch (error) {
+      return mailServerFailure(error);
+    }
+  }
   const passwordHash = await hashPassword(password);
   const now = new Date();
   const [users] = await pool.query<UserRow[]>("SELECT id FROM users WHERE email = ? AND role = 'employee' AND company_id = ? LIMIT 1", [

@@ -3,6 +3,8 @@ import { ButtonLink, Container, PageIntro, shellClass } from "@/components/chrom
 import { MailPhotos } from "@/components/MailPhotos";
 import { MailboxStage } from "@/components/MailboxStage";
 import { PlanCards } from "@/components/PlanCards";
+import { formatPrice } from "@/lib/format";
+import { getPublicPlans } from "@/lib/public-plans";
 
 export const metadata: Metadata = {
   title: "Plans",
@@ -14,14 +16,16 @@ const questions = [
   ["Can I pay here?", "Yes. Choose a plan, enter the company, then pay the monthly price plus GST by card, UPI, or net banking."],
 ];
 
-export default function PricingPage() {
+export default async function PricingPage() {
+  const plans = await getPublicPlans();
+  const prices = plans.map((plan) => `${plan.name} ${formatPrice(plan.priceMonthlyInr)}`).join(", ");
   return (
     <Container className="pb-16">
       <PageIntro
         crumb="Pricing"
         eyebrow="Plans"
         title="Simple monthly pricing."
-        lead="Desk ₹1, Studio ₹49, House ₹99, Hall ₹149 a month. Mail on your domain is on every plan."
+        lead={prices ? `${prices} a month. Mail on your domain is on every plan.` : "Mail on your domain is on every plan."}
       />
       <div className="mt-12">
         <PlanCards />

@@ -2,15 +2,17 @@ import { createHash, randomBytes, timingSafeEqual } from "crypto";
 import { readFile } from "fs/promises";
 import path from "path";
 import type { RowDataPacket } from "mysql2";
+import { findPublicPlan } from "@/lib/catalog";
 import { getPool } from "@/lib/db";
-import { getPlan, monthlyGstPaise, monthlyTotalPaise, type Plan } from "@/lib/plans";
+import { monthlyGstPaise, monthlyTotalPaise } from "@/lib/plans";
+import { addColumnIfMissing } from "@/lib/schema-helpers";
 
 export type PaymentMethod = "card" | "upi" | "netbanking";
 export type OrderStatus = "pending_payment" | "paid" | "failed";
 
 export type CheckoutOrder = {
   id: string;
-  planId: Plan["id"];
+  planId: string;
   planName: string;
   amountInr: number;
   gstPaise: number;
@@ -27,11 +29,14 @@ export type CheckoutOrder = {
   razorpayPaymentId?: string;
   createdAt: string;
   paidAt?: string;
+  /** Plan limits copied onto the order when it is created, so later plan edits do not change a purchase. */
+  mailboxLimit?: number;
+  storageGb?: number;
 };
 
 type OrderRow = RowDataPacket & {
   id: string;
-  plan_id: Plan["id"];
+  plan_id: string;
   plan_name: string;
   amount_inr: number;
   gst_paise: number;
@@ -48,6 +53,8 @@ type OrderRow = RowDataPacket & {
   razorpay_payment_id: string | null;
   created_at: Date | string;
   paid_at: Date | string | null;
+  mailbox_limit?: number | null;
+  storage_gb?: number | null;
 };
 
 let ready: Promise<void> | null = null;
@@ -79,6 +86,8 @@ function toOrder(row: OrderRow): CheckoutOrder {
     razorpayPaymentId: row.razorpay_payment_id ?? undefined,
     createdAt: stamp(row.created_at) ?? new Date(0).toISOString(),
     paidAt: stamp(row.paid_at),
+    mailboxLimit: row.mailbox_limit ?? undefined,
+    storageGb: row.storage_gb ?? undefined,
   };
 }
 
@@ -145,7 +154,34 @@ async function setupOrders() {
       UNIQUE KEY orders_razorpay (razorpay_order_id)
     )
   `);
+  await widenOrderColumns();
   await importSavedOrders();
+}
+
+async function columnType(column: string) {
+  const [rows] = await getPool().query<RowDataPacket[]>(
+    "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = ?",
+    [column],
+  );
+  return String(rows[0]?.COLUMN_TYPE ?? "").toLowerCase();
+}
+
+/**
+ * Orders can be for any plan the Super Admin publishes: longer plan ids and names, prices with paise,
+ * and the plan limits copied onto each order. Only widens columns and adds new ones; no data changes.
+ */
+async function widenOrderColumns() {
+  if ((await columnType("plan_id")) === "varchar(20)") {
+    await getPool().query("ALTER TABLE orders MODIFY plan_id VARCHAR(32) NOT NULL");
+  }
+  if ((await columnType("plan_name")) === "varchar(40)") {
+    await getPool().query("ALTER TABLE orders MODIFY plan_name VARCHAR(120) NOT NULL");
+  }
+  if ((await columnType("amount_inr")).startsWith("int")) {
+    await getPool().query("ALTER TABLE orders MODIFY amount_inr DECIMAL(12,2) NOT NULL");
+  }
+  await addColumnIfMissing("orders", "mailbox_limit", "INT NULL");
+  await addColumnIfMissing("orders", "storage_gb", "INT NULL");
 }
 
 export function prepareOrders() {
@@ -179,14 +215,15 @@ export async function findByRazorpayOrderId(razorpayOrderId: string) {
 }
 
 export async function createOrder(input: {
-  planId: Plan["id"];
+  planId: string;
   companyName: string;
   companyDomain: string;
   adminName: string;
   adminEmail: string;
   contactNumber: string;
 }) {
-  const plan = getPlan(input.planId);
+  // The plan and its price always come from the database, never from the browser.
+  const plan = await findPublicPlan(input.planId);
   if (!plan) return null;
   await prepareOrders();
   const order: CheckoutOrder = {
@@ -204,11 +241,13 @@ export async function createOrder(input: {
     contactNumber: input.contactNumber,
     status: "pending_payment",
     createdAt: new Date().toISOString(),
+    mailboxLimit: plan.mailboxes,
+    storageGb: plan.storagePerMailboxGb,
   };
   await getPool().query(
     `INSERT INTO orders
-      (id, plan_id, plan_name, amount_inr, gst_paise, amount_paise, currency, company_name, company_domain, admin_name, admin_email, contact_number, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, 'pending_payment', ?)`,
+      (id, plan_id, plan_name, amount_inr, gst_paise, amount_paise, currency, company_name, company_domain, admin_name, admin_email, contact_number, status, created_at, mailbox_limit, storage_gb)
+     VALUES (?, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, 'pending_payment', ?, ?, ?)`,
     [
       order.id,
       order.planId,
@@ -222,6 +261,8 @@ export async function createOrder(input: {
       order.adminEmail,
       order.contactNumber,
       new Date(order.createdAt),
+      order.mailboxLimit,
+      order.storageGb,
     ],
   );
   return order;

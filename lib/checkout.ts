@@ -1,7 +1,6 @@
-import type { Plan } from "@/lib/plans";
-
 export type CheckoutInput = {
-  planId: Plan["id"];
+  /** Checked against the active plans in the database when the order is created. */
+  planId: string;
   companyName: string;
   companyDomain: string;
   adminName: string;
@@ -19,7 +18,8 @@ export function validateCheckout(body: unknown): { ok: true; value: CheckoutInpu
   if (!body || typeof body !== "object") return { ok: false, error: "Send the company details as JSON." };
   const raw = body as Record<string, unknown>;
   const planId = String(raw.planId ?? "");
-  if (planId !== "desk" && planId !== "studio" && planId !== "house" && planId !== "hall") {
+  // Shape check only; createOrder confirms the plan is active and takes its price from the database.
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(planId)) {
     return { ok: false, error: "Choose a published plan." };
   }
   const companyName = String(raw.companyName ?? "").trim().replace(/\s+/g, " ");

@@ -3,8 +3,9 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { ButtonLink, Container, PageIntro } from "@/components/chrome";
 import { DocsToc, type DocsTocGroup } from "@/components/DocsToc";
-import { formatInr, formatInrPaise } from "@/lib/format";
-import { GST_PERCENT, monthlyTotalPaise, plans } from "@/lib/plans";
+import { formatInrPaise, formatPrice } from "@/lib/format";
+import { GST_PERCENT, monthlyTotalPaise } from "@/lib/plans";
+import { getPublicPlans } from "@/lib/public-plans";
 
 export const metadata: Metadata = {
   title: "Documentation",
@@ -213,7 +214,8 @@ function MobileToc() {
 
 /* ---------------------------------------------------------------------- page */
 
-export default function DocsPage() {
+export default async function DocsPage() {
+  const plans = await getPublicPlans();
   return (
     <div className="bg-paper">
       <Container className="pb-24">
@@ -295,7 +297,7 @@ export default function DocsPage() {
                 </Link>,
                 String(plan.mailboxes),
                 `${plan.storagePerMailboxGb} GB`,
-                formatInr(plan.priceMonthlyInr),
+                formatPrice(plan.priceMonthlyInr),
                 formatInrPaise(monthlyTotalPaise(plan)),
               ])}
             />
